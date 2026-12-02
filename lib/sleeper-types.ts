@@ -21,7 +21,7 @@ export type Transaction = {
   waiver_budget?: { sender: number; receiver: number; amount: number }[];
   settings?: { waiver_bid?: number } | null;
 };
-export type Player = { full_name?: string; first_name?: string; last_name?: string; position?: string; team?: string | null; injury_status?: string | null };
+export type Player = { full_name?: string; first_name?: string; last_name?: string; position?: string; fantasy_positions?: string[] | null; team?: string | null; injury_status?: string | null };
 export type Players = Record<string, Player>;
-export type Team = { id: number; name: string; manager: string | null; username?: string | null; avatars?: string[]; coManagers: string[]; roster: Roster; wins: number | null; losses: number | null; ties: number | null; pointsFor: number | null; pointsAgainst: number | null };
+export type Team = { id: number; name: string; customName?: string | null; manager: string | null; username?: string | null; avatars?: string[]; coManagers: string[]; roster: Roster; wins: number | null; losses: number | null; ties: number | null; pointsFor: number | null; pointsAgainst: number | null };
 export type AvailablePick = { season: string; round: number; originalRosterId: number; ownerId: number; source: "scheduled" | "reported trade" };

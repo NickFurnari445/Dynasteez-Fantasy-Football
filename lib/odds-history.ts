@@ -3,11 +3,14 @@ import { randomUUID } from "node:crypto";
 import path from "node:path";
 import type { Futures } from "./season-odds";
 import type { WeeklyResult } from "./weekly-odds";
+import type { PregamePlayers } from "./newsletter-lineup";
 
 export type OddsSnapshot = {
   league: string; season: string; week: number; version: string; at: string; futures: Futures;
 };
-type PregameSnapshot = Pick<OddsSnapshot, "league" | "season" | "week" | "version" | "at"> & { lines: WeeklyResult["lines"] };
+type PregameSnapshot = Pick<OddsSnapshot, "league" | "season" | "week" | "version" | "at"> & {
+  lines: WeeklyResult["lines"]; players?: PregamePlayers;
+};
 
 export function snapshotStore(root?: string) {
   const base = root && path.isAbsolute(root) && !process.env.VERCEL ? root : null;

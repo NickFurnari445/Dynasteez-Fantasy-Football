@@ -34,9 +34,12 @@ async function main() {
     jackbruni:'Jack Bruni', jakefink36:'Jake Fink', jcardinal1:'John Cardinal', joshydee:'Josh Denison',
     ltypel2:'Nico Depalle', lukelynn:'Luke Lynn', nickfurnari15:'Nick Furnari',
   };
+  const teamNames = {antbennett10:'Team antbennett10', bdempseynh:'Team bdempseynh', bobthebuilderdoes69:'Team bobthebuilderdoes69'};
   for (const roster of rosters) {
     const user = users.find(u=>u.user_id===roster.owner_id);
-    assert.ok(home.includes(user.metadata?.team_name?.trim() || user.display_name || user.username));
+    const handle = (user.username || user.display_name).toLowerCase();
+    const teamName = teamNames[handle] || user.metadata?.team_name?.trim() || user.display_name || user.username;
+    assert.ok(home.includes(teamName));
     const settings = roster.settings;
     for (const field of ['fpts','fpts_against']) {
       if (settings[field] != null && settings[field+'_decimal'] != null) {
@@ -45,6 +48,7 @@ async function main() {
       }
     }
     const team = await page(`/teams/${roster.roster_id}`);
+    if (teamNames[handle]) assert.ok(team.includes(teamName));
     const name = managerNames[(user.username || user.display_name).toLowerCase()];
     assert.ok(name && home.includes(name) && team.includes(name), 'Verified manager ' + name);
     assert.ok(team.includes('Starting lineup') && team.includes('Taxi Squad'));
@@ -86,7 +90,8 @@ async function main() {
   const holderName = id => {
     const roster = rosters.find(entry => entry.roster_id === id);
     const user = users.find(entry => entry.user_id === roster?.owner_id);
-    return user?.metadata?.team_name?.trim() || user?.display_name || user?.username;
+    const handle = (user?.username || user?.display_name)?.toLowerCase();
+    return teamNames[handle] || user?.metadata?.team_name?.trim() || user?.display_name || user?.username;
   };
   for (let week = league.settings.start_week || 1; week <= Math.min(league.settings.last_scored_leg, league.settings.playoff_week_start - 1); week++) {
     const entries = await snapshot(`league/${leagueId}/matchups/${week}`);
@@ -114,8 +119,11 @@ async function main() {
   assert.ok(!home.includes('Recent transactions'));
   const newsletter = await page('/weekly-newsletter');
   assert.ok(newsletter.includes('Dynasteez Weekly') && newsletter.includes('Copy Newsletter'));
+  assert.ok(newsletter.includes('class="edition-table"'));
+  assert.equal((newsletter.match(/<th scope="row"/g) ?? []).length, 10);
+  assert.ok(!newsletter.includes('Player of the Week'));
   if (league.settings.last_scored_leg > 0) {
-    assert.ok(newsletter.includes('Matchup of the Week') && newsletter.includes('Weekly superlatives'));
+    assert.ok(newsletter.includes('Weekly Superlatives'));
     const finalWeek = league.settings.last_scored_leg;
     assert.ok(newsletter.includes('Week ' + finalWeek + ' recap'));
     const finalRows = await snapshot('league/' + leagueId + '/matchups/' + finalWeek);

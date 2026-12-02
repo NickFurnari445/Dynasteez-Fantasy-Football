@@ -7,7 +7,7 @@ const ts = require('typescript');
 
 // Compile the framework-independent adapter modules using the project's TypeScript.
 const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'dynasteez-sleeper-tests-'));
-for (const name of ['sleeper-types', 'sleeper-model', 'sleeper-cache', 'league-results', 'league-identity', 'weekly-editorial', 'weekly-lineup', 'nfl-week', 'playoff-odds', 'odds-math', 'season-odds', 'weekly-odds', 'odds-history']) {
+for (const name of ['sleeper-types', 'sleeper-model', 'sleeper-cache', 'league-results', 'league-identity', 'weekly-editorial', 'weekly-lineup', 'newsletter-lineup', 'nfl-week', 'playoff-odds', 'odds-math', 'season-odds', 'weekly-odds', 'odds-history']) {
   const source = fs.readFileSync(path.join(__dirname, '..', 'lib', name + '.ts'), 'utf8');
   fs.writeFileSync(path.join(directory, name + '.js'), ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, esModuleInterop: true } }).outputText);
 }
@@ -318,6 +318,7 @@ test('championship requires a completed league and a decided title bracket', () 
 const { managerIdentity, teamAvatars } = require(path.join(directory, 'league-identity.js'));
 const { buildEdition, preview, weeklyStandings } = require(path.join(directory, 'weekly-editorial.js'));
 const { lineupGroups } = require(path.join(directory, 'weekly-lineup.js'));
+const { analyzeLineup, slotEligible } = require(path.join(directory, 'newsletter-lineup.js'));
 const { offensiveProjection, lineupProjection, nflGameStatus, weekByeTeams } = require(path.join(directory, 'nfl-week.js'));
 const { identityAvatars } = require(path.join(directory, 'league-identity.js'));
 
@@ -339,6 +340,23 @@ test('team avatar wins over manager avatar, and generic or unsafe avatars are om
     'https://sleepercdn.com/uploads/team.png', 'https://sleepercdn.com/avatars/thumbs/' + user.avatar,
   ]);
   assert.deepEqual(teamAvatars({metadata:{avatar:'javascript:alert(1)'}}), []);
+});
+
+test('newsletter preserves an explicit custom team name even when it matches the handle', () => {
+  const { teamName } = require(path.join(directory, 'weekly-editorial.js'));
+  const roster = { roster_id:1, owner_id:'739563947254013952' };
+  const user = { user_id:roster.owner_id, username:'NickFurnari15', display_name:'Sleeper profile' };
+  const resolve = user => teamName({ data:{ teams:model.makeTeams([roster],[user]), uncertain:new Set() } }, 1);
+  assert.equal(resolve({ ...user, metadata:{ team_name:'NickFurnari15' } }), 'NickFurnari15');
+  assert.equal(resolve(user), 'Nick Furnari');
+  for (const [id, name] of [
+    ['1180998712864174080', 'Team antbennett10'],
+    ['739566917194530816', 'Team bdempseynh'],
+    ['1395847710942171136', 'Team bobthebuilderdoes69'],
+  ]) {
+    const [team] = model.makeTeams([{ roster_id:1, owner_id:id }], [{ user_id:id, metadata:{team_name:'Old name'} }]);
+    assert.equal(team.name, name);
+  }
 });
 
 function editorialFixture() {
@@ -365,13 +383,142 @@ test('newsletter recaps finals only, recognizes tied awards, and keeps historica
   assert.equal(edition.awards.find(a => a.title === 'Player of the Week'), undefined);
   assert.equal(edition.previews.length, 2);
   assert.equal(buildEdition(season, 3).recaps.length, 0);
-  assert.match(preview(season, season.weeks[0].games[0]).headline, /schedule/i);
-  assert.equal(preview(season, season.weeks[1].games[0]).headline, "Pressure at the playoff line");
+  assert.match(preview(season, season.weeks[0].games[0]).headline, /North vs\. South.*Week 1/i);
+  assert.match(preview(season, season.weeks[1].games[0]).headline, /North.*South.*cutoff/i);
   season.league.settings.playoff_teams = 0;
-  assert.equal(preview(season, season.weeks[1].games[0]).headline, "A rematch with unfinished business");
+  assert.match(preview(season, season.weeks[1].games[0]).headline, /South.*4\.00-point loss/i);
   assert.equal(weeklyStandings(season, 2).length, 0);
   season.league.settings.league_average_match = 1;
   assert.equal(weeklyStandings(season, 1).length, 0);
+});
+
+test('lineup assignment resolves positional overlap instead of double-counting a high scorer', () => {
+  const slots = ['RB', 'FLEX', 'SUPER_FLEX', 'BN', 'IR', 'TAXI'];
+  const players = {r:{position:'RB'}, w:{position:'WR'}, q:{position:'QB'}, q2:{position:'QB'}, t:{position:'TE'},
+    multi:{position:'WR', fantasy_positions:['WR','RB']}, ir:{position:'RB'}, taxi:{position:'QB'}};
+  const starters = ['r', 'w', 'q'];
+  const active = [...starters, 'q2', 't', 'multi'];
+  const row = {starters, players:[...active, 'ir', 'taxi'], starters_points:[5, 6, 7],
+    players_points:{r:5, w:6, q:7, q2:23, t:24, multi:25, ir:90, taxi:100}};
+  const eligibility = Object.fromEntries(active.map(id => [id, players[id].fantasy_positions ?? [players[id].position]]));
+  const result = analyzeLineup(row, slots, players, 20, {active, starters, positions:eligibility}, {multi:14, r:7});
+  assert.equal(result.actual, 18);
+  assert.equal(result.optimal, 72);
+  assert.equal(result.gain, 54);
+  assert.equal(result.efficiency, .25);
+  assert.equal(result.verified, true);
+  assert.deepEqual(result.optimalIds, ['multi','t','q2']);
+  assert.equal(result.needsMultiple, true);
+  assert.ok(result.substitutions.every(swap => !['ir','taxi'].includes(swap.in)));
+  assert.equal(result.substitutions.find(swap => swap.in === 'multi' && swap.out === 'r').projectionGap, 7);
+  assert.equal(result.substitutions.find(swap => swap.in === 'multi' && swap.out === 'r').flips, false, 'a tie is not a win');
+  assert.equal(analyzeLineup(row, slots, players, 19.99, {active, starters, positions:eligibility}).substitutions[0].flips, true);
+  assert.equal(analyzeLineup(row, slots, players, 20).verified, false);
+  assert.equal(slotEligible('FLEX', ['QB']), false);
+  assert.equal(slotEligible('SUPERFLEX', ['QB']), true);
+  assert.equal(slotEligible('FLEX', ['K']), false);
+});
+
+test('lineup assignment supports flex reshuffles and retains known starters with missing catalog entries', () => {
+  const players = {r:{position:'RB'}, w:{position:'WR'}, q:{position:'QB'}};
+  const row = {starters:['r','w','missing'], players:['r','w','missing','q'],
+    players_points:{r:10, w:20, missing:-2, q:28}};
+  const result = analyzeLineup(row, ['FLEX','SUPERFLEX','K'], players, 3);
+  assert.deepEqual(result.optimalIds, ['w','q','missing']);
+  assert.deepEqual(result.added, ['q']);
+  assert.equal(result.actual, 28);
+  assert.equal(result.gain, 18);
+  assert.equal(result.verified, false);
+  assert.equal(result.substitutions.find(swap => swap.out === 'r').shifted, true);
+  assert.equal(analyzeLineup({...row, starters:['r','r','missing']}, ['FLEX','SUPERFLEX','K'], players, 3), null);
+  assert.deepEqual(analyzeLineup({starters:['0'], players:['q'], players_points:{q:28}}, ['QB'], players, null).optimalIds, ['q']);
+});
+
+test('lineup alternatives respect both incoming and incumbent game locks', () => {
+  const players = {a:{position:'QB'}, b:{position:'RB'}, c:{position:'QB'}, d:{position:'RB'}};
+  const starters = ['a','b'];
+  const row = {starters, players:Object.keys(players), starters_points:[3,4], players_points:{a:3,b:4,c:24,d:25}};
+  const snapshot = {active:row.players, starters, positions:{a:['QB'],b:['RB'],c:['QB'],d:['RB']},
+    asOf:100, locks:{a:90,b:120,c:130,d:100}};
+  const restricted = analyzeLineup(row, ['QB','FLEX'], players, 1, snapshot);
+  assert.equal(restricted.gain, 0);
+  assert.deepEqual(restricted.substitutions, []);
+  const early = analyzeLineup(row, ['QB','FLEX'], players, 1, {...snapshot, asOf:89});
+  assert.equal(early.gain, 42);
+  assert.equal(early.substitutions.length, 2);
+});
+
+test('newsletter separates hindsight from a verified sit decision and supports all seven awards', () => {
+  const teams = Array.from({length:10}, (_, i) => ({id:i+1, name:'Team '+(i+1), manager:'Manager '+(i+1), roster:{}}));
+  const league = {season:'2026', status:'in_season', total_rosters:10, roster_positions:['QB','FLEX','BN'],
+    settings:{start_week:1, last_scored_leg:3, playoff_week_start:7, playoff_teams:6}};
+  const players = {};
+  teams.forEach(({id}) => {
+    players['q'+id] = {full_name:'Quarterback '+id, position:'QB'};
+    players['w'+id] = {full_name:'Receiver '+id, position:'WR'};
+    players['b'+id] = {full_name:'Backup '+id, position:'QB'};
+  });
+  const week = (week, status, results) => ({
+    week, games:results.map(([a,b,x,y], i) => ({id:String(i), week, phase:'regular', status, sides:[a,b], scores:[x,y]})),
+    source:{data:results.flatMap(([a,b,x,y], i) => [[a,x],[b,y]].map(([id,value]) => ({
+      roster_id:id, matchup_id:i+1, starters:['q'+id,'w'+id], players:['q'+id,'w'+id,'b'+id],
+      starters_points:[id === 1 && week === 2 ? 2 : 25, value - (id === 1 && week === 2 ? 2 : 25)],
+      players_points:{['b'+id]:id === 1 && week === 2 ? 24 : 10},
+    })))},
+  });
+  const first = [[1,10,125,70],[2,9,110,90],[3,8,108,91],[4,7,107,92],[5,6,100,93]];
+  const next = [[1,10,116,120],[2,9,150,68],[3,8,127,89],[4,7,112,113],[5,6,100,99]];
+  const weeks = [week(1,'final',first), week(2,'final',next), week(3,'final',first)];
+  const season = {league,data:{teams,uncertain:new Set()},weeks,final:weeks.flatMap(entry => entry.games)};
+  const roster = {active:['q1','w1','b1'], starters:['q1','w1'], positions:{q1:['QB'],w1:['WR'],b1:['QB']}};
+  const evidence = {recapPlayers:{rosters:{1:roster}, projections:{q1:13,b1:20}},
+    playoffOdds:{9:{percent:4},10:{percent:2}}};
+  const verified = buildEdition(season, 3, players, evidence);
+  assert.equal(verified.standings.length, 10);
+  assert.equal(verified.standings.find(row => row.team.id === 10).record, '1–1');
+  assert.equal(verified.byeSlots, 2);
+  assert.equal(verified.awards.length, 7);
+  assert.ok(verified.awards.every(award => award.icon && award.entries.every(entry => entry.stat && entry.body)));
+  assert.deepEqual(verified.awards.find(a => a.title === 'Biggest Blowout').entries[0].ids, [2,9]);
+  assert.deepEqual(verified.awards.find(a => a.title === 'Cancun Watch').entries.flatMap(entry => entry.ids).sort(), [10,9]);
+  assert.equal(verified.awards.find(a => a.title === 'Burger of the Week').entries[0].player, 'Quarterback 1');
+  assert.match(verified.recaps[0].body, /was projected 7\.00 points higher/);
+  assert.doesNotMatch(buildEdition(season, 3, players).recaps[0].body, /Backup 1|archive|if both were available/);
+  const defense = buildEdition(season, 3, players, {...evidence, recapPlayers:{...evidence.recapPlayers, projections:{q1:19,b1:10}}});
+  assert.match(defense.recaps[0].body, /defensible call/);
+  assert.deepEqual(buildEdition(season, 3, players, evidence), verified);
+  assert.equal(verified.previews.filter(story => story.featured).length, 1);
+  assert.doesNotMatch(verified.previews[0].body, /provisional|Final ·/);
+  const line = {rosterIds:[1,10], sides:[{projected:120, spread:'-10.0', moneyline:.65},
+    {projected:110, spread:'+10.0', moneyline:.35}]};
+  const withLine = buildEdition(season, 3, players, {...evidence, previewLines:{0:line}});
+  assert.equal(withLine.previews.find(story => story.game.id === '0').line, line);
+  assert.match(withLine.previews.find(story => story.game.id === '0').body, /early Odds Center line.*-10\.0/);
+  const emptyStarter = { ...roster, starters: ['q1', '0'] };
+  const otherRoster = { active:['q10','w10'], starters:['q10','w10'], positions:{q10:['QB'],w10:['WR']} };
+  const previewsWith = roster => buildEdition(season, 3, players, {...evidence, previewLines:{0:line},
+    previewPlayers:{rosters:{1:roster, 10:otherRoster}, projections:{q1:15,w1:12,q10:12,w10:14,b1:24},
+      clubs:{w1:'BUF'}, byeTeams:['BUF'], injuries:{q1:'OUT'}}});
+  for (const snapshot of [roster, emptyStarter]) {
+    const { previews } = previewsWith(snapshot);
+    assert.equal(previews.find(story => story.game.id === '0').line, undefined);
+    assert.doesNotMatch(previews.map(story => story.body).join(' '), /listed out|empty slot|NFL bye|decision at|from the bench/i);
+  }
+  const headlines = [...verified.recaps, ...verified.previews].map(story => story.headline.toLowerCase());
+  assert.equal(headlines.length, 10);
+  assert.equal(new Set(headlines).size, 10);
+  assert.ok(headlines.every(headline => !headline.includes('manager')));
+  const copy = [verified.intro, ...verified.recaps.map(story => story.body),
+    ...verified.previews.map(story => story.body), ...verified.awards.flatMap(award => award.entries.map(entry => entry.body)), verified.closing].join(' ');
+  assert.doesNotMatch(copy, /mercy rule|mercy setting/i);
+  assert.match(verified.previews[0].body, /Manager \d+/);
+  assert.match(verified.recaps[0].body, /heads-up|price for fading/);
+  assert.ok((copy.match(/boarding gate is open/g) ?? []).length <= 1);
+  const beforeUpdate = buildEdition(season, 4, players);
+  season.weeks[2].games[0].scores[0] = 250;
+  const afterUpdate = buildEdition(season, 4, players);
+  assert.notEqual(beforeUpdate.awards[0].entries[0].stat, afterUpdate.awards[0].entries[0].stat);
+  assert.deepEqual(buildEdition(season, 3, players, evidence).standings, verified.standings);
 });
 
 test('historical lineup uses ordered slots, missing scores, and archived players only', () => {

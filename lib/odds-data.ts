@@ -1,9 +1,10 @@
 import "server-only";
 import { cache } from "react";
 import { hash } from "node:crypto";
-import { getCurrentLeagueData, getCurrentSeasonOdds, getLeagueResults, getNflWeek, getWeeklyMatchups, oddsModelVersion } from "./sleeper";
+import { getCurrentLeagueData, getCurrentSeasonOdds, getLeagueResults, getNflWeek, getPlayers, getWeeklyMatchups, oddsModelVersion } from "./sleeper";
 import { lastScored, seasonGames, validWeek } from "./league-results";
-import { nflGameStatus } from "./nfl-week";
+import { nflGameStatus, nflTeamCode } from "./nfl-week";
+import { startingSlots, type PregamePlayers } from "./newsletter-lineup";
 import { snapshotStore } from "./odds-history";
 import { scoringStats } from "./playoff-odds";
 import { historicalDeviation, lineupTotal, simulateWeekly, starterProjection, type PlayerProfile, type WeeklyProfile } from "./weekly-odds";
@@ -34,7 +35,7 @@ export const getFuturesView = cache(async () => {
   return { data, futures: result?.futures ?? null, playoffOdds: result?.playoffOdds ?? null, snapshots, storageAvailable };
 });
 
-export const getWeeklyView = cache(async (requested?: number) => {
+export const getWeeklyView = cache(async (requested?: number, capturePlayers = false) => {
   const data = await getCurrentLeagueData();
   const league = data.league.data;
   const state = data.state.error ? null : data.state.data;
@@ -47,7 +48,8 @@ export const getWeeklyView = cache(async (requested?: number) => {
   const weeks = Array.from({ length: Math.max(0, maximum - minimum + 1) }, (_, i) => minimum + i);
   const week = validWeek(requested) && weeks.includes(requested) ? requested : data.week;
   const base = { data, weeks, week, record: null as number | null, result: null as ReturnType<typeof simulateWeekly> | null,
-    names: {} as Record<string, string>, archived: null as Awaited<ReturnType<typeof history.getPregame>> };
+    names: {} as Record<string, string>, archived: null as Awaited<ReturnType<typeof history.getPregame>>,
+    pregamePlayers: undefined as PregamePlayers | undefined };
   if (!league || week === null || !weeks.includes(week)) return { ...base, games: [] };
   const source = await getWeeklyMatchups(league.league_id, week);
   let games = seasonGames(league, data.state.data, week, source.data ?? [], new Set(data.teams.map(team => team.id)));
@@ -91,7 +93,43 @@ export const getWeeklyView = cache(async (requested?: number) => {
     if (entry.player?.position) positions.set(entry.player_id, entry.player.position);
     names[entry.player_id] = [entry.player?.first_name, entry.player?.last_name].filter(Boolean).join(" ") || entry.player_id;
   }
-  const slots = league.roster_positions?.filter(position => !["BN", "IR", "TAXI"].includes(position)).length ?? 0;
+  const slots = startingSlots(league.roster_positions).length;
+  let pregamePlayers: PregamePlayers | undefined;
+  if ((capturePlayers || history.enabled && !base.archived) && !data.rosters.error) {
+    const directory = await getPlayers();
+    if (directory.data && earliest.every(date => date > Date.now())) {
+      const catalog = directory.data;
+      const asOf = Date.now();
+      const rosters: PregamePlayers["rosters"] = {};
+      const clubs: Record<string, string> = {};
+      const injuries: Record<string, string> = {};
+      const nflEntries = new Map(nfl.projections.map(entry => [entry.player_id, entry]));
+      const locksByClub = new Map(nfl.games.flatMap(game => [game.home, game.away]
+        .map(club => [nflTeamCode(club), Date.parse(game.date)] as const)));
+      for (const row of source.data ?? []) {
+        const roster = data.teams.find(team => team.id === row.roster_id)?.roster;
+        if (!roster?.players || !row.players || !row.starters) continue;
+        const active = row.players.filter(id => roster.players!.includes(id) && !roster.reserve?.includes(id) && !roster.taxi?.includes(id));
+        const eligibility: Record<string, string[]> = {};
+        const locks: Record<string, number> = {};
+        for (const id of active) {
+          const entry = nflEntries.get(id);
+          const primary = entry?.player?.position ?? catalog[id]?.position;
+          const team = entry?.team ?? catalog[id]?.team;
+          eligibility[id] = catalog[id]?.fantasy_positions ?? (primary ? [primary] : []);
+          if (team) {
+            clubs[id] = nflTeamCode(team);
+            const lock = locksByClub.get(clubs[id]);
+            if (lock !== undefined) locks[id] = lock;
+          }
+          const injury = entry?.player?.injury_status ?? (!directory.error ? catalog[id]?.injury_status : null);
+          if (injury) injuries[id] = injury;
+        }
+        rosters[row.roster_id] = { active, starters: row.starters, positions: eligibility, asOf, locks };
+      }
+      pregamePlayers = { rosters, projections: Object.fromEntries(projections), clubs, injuries, byeTeams: [...nfl.byeTeams] };
+    }
+  }
   const samples: Record<number, number[]> = {};
   const playerScores = new Map<string, number[]>();
   for (const game of season?.regular ?? []) {
@@ -157,11 +195,11 @@ export const getWeeklyView = cache(async (requested?: number) => {
     if (weeklyCache.size >= 8) weeklyCache.clear();
     weeklyCache.set(key, result);
   }
-  if (history.enabled && !base.archived && Object.keys(result.lines).length && earliest.every(date => date > Date.now())) {
+  if (history.enabled && !base.archived && (Object.keys(result.lines).length || pregamePlayers) && earliest.every(date => date > Date.now())) {
     await history.savePregame({ league: league.league_id, season: league.season, week, version: oddsModelVersion,
-      at: new Date().toISOString(), lines: result.lines }).catch(error => {
+      at: new Date().toISOString(), lines: result.lines, players: pregamePlayers }).catch(error => {
       console.warn("[Odds Center] Pregame snapshot unavailable", error);
     });
   }
-  return { ...base, games, record, result, names };
+  return { ...base, games, record, result, names, pregamePlayers };
 });

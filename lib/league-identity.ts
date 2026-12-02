@@ -2,9 +2,9 @@ import type { Roster, User } from "./sleeper-types";
 
 // Confirmed Sleeper IDs keep the mapping stable when usernames change.
 const managers = [
-  ["1180998712864174080", "antbennett10", "Anthony Bennett"],
-  ["739566917194530816", "bdempseyNH", "Blake Dempsey"],
-  ["1395847710942171136", "Bobthebuilderdoes69", "Jack O'Neill"],
+  ["1180998712864174080", "antbennett10", "Anthony Bennett", "Team antbennett10"],
+  ["739566917194530816", "bdempseyNH", "Blake Dempsey", "Team bdempseynh"],
+  ["1395847710942171136", "Bobthebuilderdoes69", "Jack O'Neill", "Team bobthebuilderdoes69"],
   ["1395281392471912448", "JackBruni", "Jack Bruni"],
   ["1395209345670606848", "JakeFink36", "Jake Fink"],
   ["1131650651114577920", "jcardinal1", "John Cardinal"],
@@ -23,6 +23,10 @@ export function managerIdentity(user: User | undefined, id = user?.user_id) {
   // A known alias on a different stable ID does not establish ownership.
   const known = (id && byId.get(id)) || (alias && (!id || alias[0] === id) ? alias : undefined);
   return { name: known ? known[2] : reported || username, username: username || (known ? known[1] : null) };
+}
+
+export function configuredTeamName(ownerId?: string | null) {
+  return ownerId ? byId.get(ownerId)?.[3] : undefined;
 }
 
 function avatarUrl(value: unknown) {

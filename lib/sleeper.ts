@@ -32,7 +32,9 @@ const stateCheck = (v: unknown): v is NflState => object(v) && string(v.season) 
 const pickCheck = (v: unknown): v is TradedPick => object(v) && string(v.season) && number(v.round) && number(v.roster_id) && number(v.owner_id);
 const draftCheck = (v: unknown): v is Draft => object(v) && string(v.draft_id) && string(v.season) && string(v.status) && optional(v.type, string) && optional(v.start_time, number) && optional(v.settings, value => object(value) && optional(value.rounds, number));
 const transactionCheck = (v: unknown): v is Transaction => object(v) && string(v.transaction_id) && string(v.type) && string(v.status) && optional(v.roster_ids, value => Array.isArray(value) && value.every(number)) && optional(v.created, number) && optional(v.status_updated, number) && optional(v.adds, numbers) && optional(v.drops, numbers) && optional(v.draft_picks, list(pickCheck)) && optional(v.settings, value => object(value) && optional(value.waiver_bid, number)) && optional(v.waiver_budget, value => Array.isArray(value) && value.every(item => object(item) && number(item.sender) && number(item.receiver) && number(item.amount)));
-const playersCheck = (v: unknown): v is Players => object(v) && Object.keys(v).length > 0 && Object.values(v).every(p => object(p) && [p.full_name,p.first_name,p.last_name,p.team,p.position,p.injury_status].every(value => optional(value, string)));
+const playersCheck = (v: unknown): v is Players => object(v) && Object.keys(v).length > 0 && Object.values(v).every(p =>
+  object(p) && [p.full_name,p.first_name,p.last_name,p.team,p.position,p.injury_status].every(value => optional(value, string)) &&
+  optional(p.fantasy_positions, strings));
 
 export const getLeagueData = cache(async (id: string = LEAGUE_ID) => {
   await connection();
@@ -57,13 +59,18 @@ const scheduleCheck = (v: unknown): v is NflGame => object(v) && [v.game_id, v.s
 const playerWeekCheck = (v: unknown): v is NflPlayerWeek => object(v) && string(v.player_id) &&
   [v.game_id, v.team, v.opponent].every(value => optional(value, string)) && numbers(v.stats) &&
   optional(v.player, player => object(player) && [player.position, player.injury_status].every(value => optional(value, string)));
+export const getHistoricalPlayerStats = cache(async (season: string, week: number) => {
+  await connection();
+  if (!/^\d{4}$/.test(season) || !validWeek(week)) return null;
+  return nflClient.get(`stats/nfl/${season}/${week}?season_type=regular`, list(playerWeekCheck), 3600);
+});
 export const getNflWeek = cache(async (season: string, week: number, historical: boolean) => {
   await connection();
   if (!/^\d{4}$/.test(season) || !validWeek(week)) return null;
   const [schedule, projections, stats] = await Promise.all([
     nflClient.get(`schedule/nfl/regular/${season}`, list(scheduleCheck)),
     nflClient.get(`projections/nfl/${season}/${week}?season_type=regular`, list(playerWeekCheck), historical ? 3600 : 300),
-    historical ? nflClient.get(`stats/nfl/${season}/${week}?season_type=regular`, list(playerWeekCheck), 3600) : null,
+    historical ? getHistoricalPlayerStats(season, week) : null,
   ]);
   const games = (schedule.data ?? []).filter(game => game.week === week);
   return { games, byeTeams: weekByeTeams(schedule.data ?? [], week, season),
