@@ -11,7 +11,9 @@ npx tsc --noEmit
 npm run build
 ```
 
-The homepage shows league metadata, roster records, points for/against, matchups for `league.settings.leg`, and the latest 15 completed trade/waiver/free-agent transactions through that week (including week 0). If the league leg is missing, a regular-season NFL state week is used only when its season matches the league. No week is guessed from the local date.
+The homepage prefers the same-season NFL week when it immediately follows the last scored week. Otherwise it uses the league leg or the same-season NFL state fallback. Regular-season pairings use the weekly feed. In the single-week postseason, both bracket feeds determine opponents and explicit winner/loser references. Weekly scores and starters are joined by roster ID. Unassigned slots wait for Sleeper. The two semifinal entrants absent from the opening draw have byes.
+
+See [weekly futures history](futures-history.md) for the separate persistent snapshot store and cron setup.
 
 Teams link to `/teams/[rosterId]` for managers, co-managers, players, starter/bench/IR/taxi status, and confirmed available draft picks. Team names fall back to actual manager names when a custom name is absent. Unresolved identities display their actual API IDs with an unavailable label. Standings display win percentage followed by points for, explicitly not official playoff seeding.
 

@@ -1,20 +1,15 @@
 import { Suspense } from "react";
 import Link from "next/link";
-import { getFuturesView, getWeeklyView } from "@/lib/odds-data";
+import { getFuturesView } from "@/lib/odds-data";
 import { americanOdds, probabilityLabel } from "@/lib/odds-math";
 import { marketLabels, type Futures, type Market } from "@/lib/season-odds";
 import type { Team } from "@/lib/sleeper-types";
-import { winnerIndex, finalGame } from "@/lib/league-results";
 import { Avatar } from "../components/avatar";
 import HistoryChart from "./history-chart";
 import "./odds.css";
 
 export const metadata = { title: "Odds Center", description: "Fair, model-generated Dynasteez fantasy football odds." };
-const tabs = [["futures", "Futures"], ["weekly", "Weekly Lines"], ["specials", "Specials"], ["history", "Odds History"]] as const;
-const specialLabels = { high: "Highest Scoring Team of the Week", low: "Lowest Scoring Team of the Week",
-  margin: "Largest Margin of Victory", close: "Closest Matchup of the Week", starter: "Highest Scoring Individual Starter of the Week",
-  record: "Any Team to Break the League’s Single-Week Scoring Record" };
-
+const tabs = [["futures", "Futures"], ["history", "Odds History"]] as const;
 function TeamLabel({ team, fallback }: { team?: Team; fallback?: string }) {
   return <span className="odds-team">
     {team && <Avatar sources={team.avatars} size={30} fallback={<span aria-hidden="true" className="odds-avatar-fallback">{team.name.slice(0, 1)}</span>}/>}
@@ -53,8 +48,12 @@ async function FuturesView({ history }: { history: boolean }) {
   const { data, futures, snapshots, storageAvailable, playoffOdds } = await getFuturesView();
   const teams = data.teams;
   const latest = data.league.data?.settings.last_scored_leg ?? 0;
-  const previous = snapshots.filter(snapshot => snapshot.week < latest).at(-1);
-  if (history) return <HistoryChart teams={teams.map(({ id, name, avatars }) => ({ id, name, avatars }))} snapshots={snapshots} storageAvailable={storageAvailable}/>;
+  const previous = snapshots.find(snapshot => snapshot.week === latest);
+  const settings = data.league.data?.settings;
+  const end = settings?.playoff_week_start && settings.playoff_teams
+    ? settings.playoff_week_start + Math.ceil(Math.log2(settings.playoff_teams)) - 1 : latest + 1;
+  if (history) return <HistoryChart through={Math.min(latest + 1, end)}
+    teams={teams.map(({ id, name, avatars }) => ({ id, name, avatars }))} snapshots={snapshots} storageAvailable={storageAvailable}/>;
   function rows(key: Market, model: Futures | null) {
     const values = model?.markets[key];
     if (!values) return null;
@@ -103,80 +102,24 @@ async function FuturesView({ history }: { history: boolean }) {
   </div>;
 }
 
-async function WeeklyView({ week, specials }: { week?: number; specials: boolean }) {
-  const view = await getWeeklyView(week);
-  const teams = new Map(view.data.teams.map(team => [team.id, team]));
-  const matchupName = (id: string) => view.games.find(game => game.id === id)?.sides.map(team => teams.get(team)?.name ?? "Team unavailable").join(" vs. ");
-  return <div className="odds-stack">
-    <div className="odds-week-heading"><h2>{specials ? "Weekly Specials" : "Weekly matchup lines"}</h2>
-      {view.weeks.length > 0 && <form className="odds-week-picker" action="/odds-center"><input type="hidden" name="tab" value={specials ? "specials" : "weekly"}/>
-        <label htmlFor="odds-week">Week</label><select id="odds-week" name="week" defaultValue={view.week ?? undefined}>{view.weeks.map(w => <option key={w} value={w}>{w}</option>)}</select><button type="submit">View</button></form>}
-    </div>
-    {specials ? <>
-      <p className="odds-note">League-wide specials require reliable inputs for every scheduled team. Equal outcomes split probability credit.</p>
-      {Object.entries(specialLabels).map(([key, label]) => {
-        const market = view.result?.specials[key];
-        return <MarketPanel key={key} title={label}>
-          {key === "record" && view.record !== null && <p className="odds-note odds-inset">Verified league record · {view.record.toFixed(2)} pts</p>}
-          {market ? <MarketRows rows={Object.entries(market).map(([id, p]) => ({ key: id, p,
-            team: ["high", "low", "margin"].includes(key) ? teams.get(Number(id)) : undefined,
-            name: key === "starter" ? view.names[id] : key === "close" ? matchupName(id) : { yes: "Yes", no: "No", tie: "No decisive matchup" }[id],
-          }))}/> : <NoMarket>{key === "starter" ? "A complete projected starter field and sufficient player-level scoring history are required." : undefined}</NoMarket>}
-        </MarketPanel>;
-      })}
-    </> : <>
-      <p className="odds-note">Pregame means use Sleeper starter projections under league scoring. Win probabilities include ties. Moneylines are conditional on a decisive result.</p>
-      {!view.games.length && <div className="odds-card"><NoMarket>No verified matchups for this week.</NoMarket></div>}
-      <div className="odds-week-grid">{view.games.map(game => {
-        const currentLine = view.result?.lines[game.id];
-        const saved = view.archived?.lines[game.id];
-        const archive = saved?.rosterIds?.every((id, i) => id === game.sides[i]) ? saved : undefined;
-        const line = currentLine ?? archive;
-        const final = finalGame(game);
-        const winner = final ? winnerIndex(game) : null;
-        return <section className="odds-card odds-match" key={game.id}>
-          <div className="odds-match-status"><span>Week {game.week}</span><strong>{final ? "Final" : game.status === "live" ? "In progress" : game.status === "pending" ? "Awaiting finalization" : "Scheduled"}</strong></div>
-          <div className="odds-match-cols odds-market-head"><span>Team</span><span>{final || game.status !== "upcoming" ? "Score" : "Proj."}</span><span>Spread</span><span>Moneyline</span></div>
-          {game.sides.map((id, i) => <div key={id} className="odds-match-cols odds-match-row">
-            <TeamLabel team={teams.get(id)}/><b>{final || game.status !== "upcoming" ? game.scores[i]?.toFixed(2) ?? "—" : line?.sides[i].projected.toFixed(1) ?? "—"}</b>
-            <span>{line?.sides[i].spread ?? "—"}</span><Odds p={line?.sides[i].moneyline ?? null} draws={line?.decisions}/>
-          </div>)}
-          {final && <p className="odds-note odds-inset">{winner === null ? "Tied matchup" : `${teams.get(game.sides[winner])?.name ?? "Team"} won`}</p>}
-          {archive && !currentLine && <p className="odds-note odds-inset">Archived pregame line · {view.archived?.at.slice(0, 10)} · Projections {archive.sides.map(side => side.projected.toFixed(1)).join(" / ")}</p>}
-          {line && line.tie !== null ? <div className="odds-match-prob">
-            <div className="odds-match-track" aria-hidden="true"><span style={{width: `${line.sides[0].win! * 100}%`}}/><span style={{width: `${line.sides[1].win! * 100}%`}}/></div>
-            <div><b>{probabilityLabel(line.sides[0].win!)}</b><span>Tie {probabilityLabel(line.tie)}</span><b>{probabilityLabel(line.sides[1].win!)}</b></div>
-          </div> : <p className="odds-note odds-inset">{final ? archive ? "Archived moneyline unavailable" : "No archived pregame line" :
-            game.status === "pending" ? "Sleeper has yet to confirm the final scores." :
-            game.status === "live" ? "Current scores shown. Live odds unavailable." :
-              line ? "Moneyline unavailable · insufficient scoring history" : "Pregame projections unavailable"}</p>}
-        </section>;
-      })}</div>
-    </>}
-  </div>;
-}
-
-async function Content({ searchParams }: { searchParams: Promise<{ tab?: string; week?: string }> }) {
+async function Content({ searchParams }: { searchParams: Promise<{ tab?: string }> }) {
   const query = await searchParams;
   const tab = tabs.find(([id]) => id === query.tab)?.[0] ?? "futures";
-  const week = typeof query.week === "string" && /^\d{1,2}$/.test(query.week) ? Number(query.week) : undefined;
   return <>
     <nav className="odds-tabs" aria-label="Odds Center sections">{tabs.map(([id, text]) =>
       <Link key={id} href={id === "futures" ? "/odds-center" : `/odds-center?tab=${id}`} aria-current={id === tab ? "page" : undefined}>{text}</Link>)}</nav>
-    <Suspense key={`${tab}/${week}`} fallback={<div className="odds-card"><p className="odds-empty" role="status">Loading league data and model estimates…</p></div>}>
-      {tab === "weekly" || tab === "specials" ? <WeeklyView week={week} specials={tab === "specials"}/> : <FuturesView history={tab === "history"}/>}
+    <Suspense key={tab} fallback={<div className="odds-card"><p className="odds-empty" role="status">Loading league data and model estimates…</p></div>}>
+      {<FuturesView history={tab === "history"}/>}
     </Suspense>
   </>;
 }
 
-export default function OddsCenter({ searchParams }: { searchParams: Promise<{ tab?: string; week?: string }> }) {
+export default function OddsCenter({ searchParams }: { searchParams: Promise<{ tab?: string }> }) {
   return <div className="odds-center">
-    <header className="odds-hero"><p>DYNASTEEZ / LEAGUE MODEL</p><h1>Odds Center</h1><span>Season futures, weekly lines, and probability history.</span></header>
+    <header className="odds-hero"><p>DYNASTEEZ / LEAGUE MODEL</p><h1>Odds Center</h1><span>Season futures and weekly odds history.</span></header>
     <Suspense fallback={<p className="odds-empty" role="status">Loading Odds Center…</p>}><Content searchParams={searchParams}/></Suspense>
     <details className="odds-card odds-detail odds-method"><summary>How are these odds calculated?</summary>
       <div className="odds-method-copy"><p>Season futures use 20,000 Monte Carlo runs. We start from finalized standings and scores, then simulate the remaining schedule and postseason using each team’s historical scoring average and volatility. In-progress scores enter the season model when Sleeper finalizes the week.</p>
-      <p>Sleeper starting lineup projections determine weekly spreads and the expected score behind weekly moneylines. Historical volatility supplies the uncertainty. Lines require complete, scorable lineups before kickoff. A combined 50-plus-yard field goal projection is insufficient when the league awards different points for 50–59 and 60-plus yards.</p>
-      <p>Weekly specials share one team score per draw. Individual starter volatility uses each player’s scoring history, informed by position when enough data is available. Tied scoring champions split probability credit.</p>
       <p>American odds are fair model estimates, rounded for readability. Extreme simulation results use one-sided 95% probability bounds. The site refreshes automatically as Sleeper data changes. History contains snapshots recorded after installation.</p></div>
     </details>
     <footer className="odds-disclaimer">Model-generated fair odds. No sportsbook margin. For entertainment and statistical analysis only.</footer>

@@ -1,10 +1,11 @@
 import { Avatar } from "./avatar";
-import { preview, recap, weeklyStandings } from "@/lib/weekly-editorial";
+import { buildEdition, byeNames, weeklyStandings } from "@/lib/weekly-editorial";
 import Link from "next/link";
 import type { ReactNode } from "react";
 import { addResult, championship, emptyRecord, finalGame, gameRecords, margin, perGame, rankTeams, recordLabel, regularSeasonComplete, resultsByRoster, seasonAwards, validWeek, winnerIndex, winPct, type RecordLine } from "@/lib/league-results";
 import { points } from "@/lib/sleeper-model";
-import { getLeagueResults, type SeasonResults } from "@/lib/sleeper";
+import { getNewsletterEvidence } from "@/lib/newsletter-data";
+import { getPlayers, getLeagueResults, type SeasonResults } from "@/lib/sleeper";
 import type { Team } from "@/lib/sleeper-types";
 import { identityAvatars } from "@/lib/league-identity";
 import { DataStatus, Empty } from "./league-views";
@@ -214,20 +215,28 @@ function rankingsFor(season: SeasonResults) {
   return coherent ? rankTeams(season.data.teams, resultsByRoster(season.regular)) : [];
 }
 
-function ThisWeek({ season, query }: { season: SeasonResults; query: Query }) {
-  const weeks = season.weeks.filter(week => week.games.length > 0);
+async function ThisWeek({ season, query }: { season: SeasonResults; query: Query }) {
   const active = season.data.state.data;
   const currentWeek = active?.season === season.league.season && active.season_type === "regular" && season.league.status === "in_season" ? active.week : null;
+  const weeks = season.weeks.filter(row => row.games.length > 0 ||
+    (row.week === currentWeek && row.week >= season.league.settings.playoff_week_start && row.week < season.league.settings.playoff_week_start + Math.ceil(Math.log2(season.league.settings.playoff_teams))));
   const selected = weeks.find(week => String(week.week) === query.week)
     ?? weeks.find(week => week.week === currentWeek)
     ?? weeks.find(week => week.games.some(game => game.status === "live"))
     ?? weeks.findLast(week => week.games.some(game => game.status === "final"));
   const before = weeklyStandings(season, (selected?.week ?? 1) - 1);
+  const byes = selected ? byeNames(season, selected.week) : [];
+  const [players, evidence] = selected?.games.some(finalGame)
+    ? await Promise.all([getPlayers(), getNewsletterEvidence(season, selected.week + 1, true)])
+    : [null, undefined];
+  const recaps = selected && players ? buildEdition(season, selected.week + 1, players.data, evidence).recaps : [];
+  const previews = selected?.games.some(game => !finalGame(game)) ? buildEdition(season, selected.week).previews : [];
   const pregame = before.length ? rankTeams(season.data.teams, resultsByRoster(season.regular.filter(game => game.week < (selected?.week ?? 1)))) : [];
   const ranks = new Map(pregame.map((row, index) => [row.team.id, index + 1]));
   return <>
     <p className="section-description">{season.league.season} schedule · {currentWeek ? `NFL Week ${currentWeek}` : "Latest available league results"}</p>
     {weeks.length > 0 && <Filters action="/this-week" fields={[{ name: "week", label: "Week", value: String(selected?.week ?? weeks[0].week), options: weeks.map(week => [String(week.week), `Week ${week.week}`]) }]}/>}
+    {byes.length > 0 && <p className="section-description">First-round byes · {byes.join(" · ")}</p>}
     {selected && <div className="matchup-grid">{selected.games.map(game => {
       const sides = game.sides.map(id => {
         const team = findTeam(season, id);
@@ -237,12 +246,13 @@ function ThisWeek({ season, query }: { season: SeasonResults; query: Query }) {
       const [a, b] = sides;
       const final = finalGame(game) ? game : null;
       const lead = final ? winnerIndex(final) : null;
-      const story = final ? recap(season, final, null, [], before) : preview(season, game, before);
+      const story = recaps.find(item => item.game === game) ?? previews.find(item => item.game === game)!;
       return <article className="panel matchup-card" key={game.id}>
+        {game.bracket && <p className="eyebrow">{game.bracket}</p>}
         <header><h2 className="publication-kicker">{story.headline}<span className="sr-only"> · Week {game.week} matchup</span></h2><span className={"badge matchup-status status-" + game.status}>{game.status === "pending" ? "Awaiting final scores" : game.status}</span></header>
         <div className="schedule-pair">
           {sides.map((side, index) => <div className="schedule-side" key={game.sides[index]}>
-            <h3><Avatar sources={side.team?.avatars}/><Link href={`/teams/${game.sides[index]}`}>{side.name}</Link></h3>
+            <h3><Avatar sources={side.team?.avatars}/><Link href={`/teams/${game.sides[index]}`}>{game.bracket && side.standing && `#${side.standing.rank} `}{side.name}</Link></h3>
             <p>{manager(side.team)}</p>
             <p className="schedule-record">{side.standing ? `${side.standing.record} · ${points(side.standing.cents / 100)} PF` : "Regular-season stats unavailable"}</p>
           </div>)}
@@ -258,6 +268,7 @@ function ThisWeek({ season, query }: { season: SeasonResults; query: Query }) {
         {a.rank && b.rank && <p className="matchup-ranks">Power rankings #{a.rank} and #{b.rank}</p>}
       </article>;
     })}</div>}
+    {selected?.completeDraw === false && <Empty>Waiting for Sleeper to confirm the remaining bracket pairings.</Empty>}
     {!selected && <Empty>{season.league.status === "in_season" ? "No paired matchups are available for the current week. Choose another published week when available." : "The league is in the offseason or has no verified completed matchups yet."}</Empty>}
     {weeks.length > 0 && <p className="source-note">Team records and points reflect verified regular-season games before the selected week. Weekly matchup projections are unavailable from the public league feed.</p>}
   </>;
@@ -269,7 +280,7 @@ function Records({ seasons, query }: { seasons: SeasonResults[]; query: Query })
   const filtered = selected ? [selected] : seasons;
   const context = new Map(filtered.flatMap(season => season.final.map(game => [game, season] as const)));
   const results = [...context.keys()].filter(game => game.phase !== "unknown" && (phase === "all" || game.phase === phase));
-  const categories = ["Highest weekly score", "Lowest weekly score", "Closest game", "Biggest blowout", "Largest margin of defeat"];
+  const categories = ["Highest weekly score", "Lowest weekly score", "Closest game", "Biggest blowout"];
   return <>
     <p className="section-description">Single-week records use completed head-to-head matchups. Tied games count for scoring records. Victory margins require a winner.</p>
     <Filters action="/records" fields={[
@@ -282,6 +293,15 @@ function Records({ seasons, query }: { seasons: SeasonResults[]; query: Query })
         const side = row.game.sides.indexOf(row.id);
         const holder = findTeam(season, row.id)?.name ?? `Roster #${row.id}`;
         const opponent = findTeam(season, row.opponent)?.name ?? `Roster #${row.opponent}`;
+        if (index === 3) return <li key={`${season.league.league_id}/${row.game.week}/${row.game.id}`}>
+          <strong className="record-value">{points(row.value)} pts</strong>
+          <p>Margin of victory · Week {row.game.week}, {season.league.season}</p>
+          <h3>{attributed(season, row.id)} over {attributed(season, row.opponent)}</h3>
+          {[side, 1 - side].map(i => <div className="blowout-side" key={i}>
+            <RecordHolder seasons={seasons} season={season} id={row.game.sides[i]}/>
+            <strong>{points(row.game.scores[i])}</strong>
+          </div>)}
+        </li>;
         return <li key={season.league.league_id + row.game.week + row.game.id + row.id}>
           <strong className="record-value">{points(row.value)} pts</strong>
           <h3><RecordHolder seasons={seasons} season={season} id={row.id}/></h3>

@@ -8,7 +8,7 @@ import { createSleeperClient, type ApiResult } from "./sleeper-cache";
 import { availablePicks, currentWeek, makeTeams, matchupScore, numeric, recentTransactions } from "./sleeper-model";
 import type { Draft, League, Matchup, NflState, Players, Roster, TradedPick, Transaction, User } from "./sleeper-types";
 import { weekByeTeams, type NflGame, type NflPlayerWeek } from "./nfl-week";
-import { bracketDecided, finalGame, lastScored, scoreCents, seasonGames, validWeek, type BracketGame } from "./league-results";
+import { bracketRows, bracketDecided, finalGame, lastScored, scoreCents, seasonGames, validWeek, type BracketGame } from "./league-results";
 import { confirmedPlayoffOdds, preparePlayoffModel, simulatePlayoffOdds, type PlayoffOdds } from "./playoff-odds";
 import { bracketOrder, playoffDimensions, simulateSeason, type Futures, type Postseason } from "./season-odds";
 
@@ -36,6 +36,10 @@ const playersCheck = (v: unknown): v is Players => object(v) && Object.keys(v).l
   object(p) && [p.full_name,p.first_name,p.last_name,p.team,p.position,p.injury_status].every(value => optional(value, string)) &&
   optional(p.fantasy_positions, strings));
 
+const draws = cache(async (id: string) => Promise.all(
+  ["winners_bracket", "losers_bracket"].map(name => client.get(`league/${id}/${name}`, list(bracketCheck)))
+));
+
 export const getLeagueData = cache(async (id: string = LEAGUE_ID) => {
   await connection();
   if (!/^\d{15,22}$/.test(id)) throw new Error("Invalid league ID");
@@ -45,13 +49,21 @@ export const getLeagueData = cache(async (id: string = LEAGUE_ID) => {
     client.get(`league/${id}/drafts`, list(draftCheck), 300), client.get(`league/${id}/traded_picks`, list(pickCheck), 300),
   ]);
   const teams = makeTeams(rosters.data ?? [], users.data ?? []);
-  const week = league.data ? currentWeek(league.data, state.data) : null;
-  const matchups = week !== null ? await client.get(`league/${id}/matchups/${week}`, list(matchupCheck)) : null;
+  const active = state.data;
+  const week = league.data && active?.season === league.data.season && active.season_type === "regular"
+    && league.data.status === "in_season" && active.week === lastScored(league.data) + 1 && validWeek(active.week)
+    ? active.week : league.data ? currentWeek(league.data, active) : null;
+  const weekly = week !== null ? await client.get(`league/${id}/matchups/${week}`, list(matchupCheck)) : null;
+  const start = league.data?.settings.playoff_week_start;
+  const draw = week && validWeek(start) && week >= start ? await draws(id) : null;
+  const slate = draw && week && validWeek(start) ? bracketRows(week - start + 1, weekly?.data ?? [],
+    draw[0].data ?? [], draw[1].data ?? [], new Set(teams.map(team => team.id))) : null;
+  const matchups = weekly && slate ? { ...weekly, data: slate.rows } : weekly;
   const uncertain = new Set((await Promise.all((rosters.data ?? []).map(async roster =>
     await observedChange(id, roster) ? roster.roster_id : null))).filter(value => value !== null));
-  return { league, teams, users, state, rosters, uncertain, week, matchups, drafts, tradedPicks,
+  return { league, teams, users, state, rosters, uncertain, week, matchups, labels: slate?.labels, drafts, tradedPicks,
     picks: tradedPicks.data && drafts.data && rosters.data ? availablePicks(rosters.data, drafts.data, tradedPicks.data) : null,
-    sources: [league, rosters, users, state, drafts, tradedPicks, ...(matchups ? [matchups] : [])],
+    sources: [league, rosters, users, state, drafts, tradedPicks, ...(matchups ? [matchups] : []), ...(draw ?? [])],
   };
 });
 export type LeagueData = Awaited<ReturnType<typeof getLeagueData>>;
@@ -85,6 +97,25 @@ export const getPlayers = cache(async () => {
   await connection();
   return client.get("players/nfl", playersCheck, 86400);
 });
+// Only finished transaction weeks before the matchup. Never consult the current roster for a trade story.
+export const priorTrades = cache(async (id: string, week: number): Promise<Record<string, number>> => {
+  const feeds = await Promise.all([week - 1, week - 2].filter(validWeek).map(w =>
+    client.get(`league/${id}/transactions/${w}`, list(transactionCheck), 3600)));
+  if (feeds.some(feed => feed.error)) return {};
+  const acquired: Record<string, number> = {};
+  for (const feed of feeds.reverse()) {
+    for (const tx of [...(feed.data ?? [])].sort((a,b) => (a.status_updated ?? 0) - (b.status_updated ?? 0))) {
+      if (tx.status !== "complete") continue;
+      for (const player of Object.keys(tx.drops ?? {})) delete acquired[player];
+      for (const [player, roster] of Object.entries(tx.adds ?? {})) {
+        if (tx.type === "trade" && tx.status_updated) acquired[player] = roster;
+        else delete acquired[player];
+      }
+    }
+  }
+  return acquired;
+});
+
 export const getTransactions = cache(async (id: string, week: number | null) => {
   await connection();
   if (week === null) return { transactions: [], sources: [], throughWeek: null };
@@ -207,6 +238,8 @@ export const getCurrentSeasonOdds = cache(async () => {
   const actual: Postseason["actual"] = {};
   const customWeeks: number[] = [];
   if (confirmed && validWeek(data.week) && data.week >= end) {
+    const [, consolation] = await draws(id);
+    const pairIds = new Set(ranked.map(entry => entry.id));
     const postseasonEnd = Math.min(18, Math.max(through, end + rounds - 1));
     const sources = await Promise.all(Array.from({ length: postseasonEnd - end + 1 }, (_, i) => getWeeklyMatchups(id, end + i)));
     for (const [i, source] of sources.entries()) {
@@ -219,7 +252,8 @@ export const getCurrentSeasonOdds = cache(async () => {
         const points = matchupScore(row);
         return points === null ? [] : [[row.roster_id, scoreCents(points)]];
       }));
-      const pairs = seasonGames(league, data.state.data, week, source.data, new Set(ranked.map(entry => entry.id)));
+      const draw = bracketRows(week - end + 1, source.data, official, consolation.data ?? [], pairIds);
+      const pairs = seasonGames(league, data.state.data, week, draw.rows, pairIds);
       if (ranked.length === 10 && [[6, 7], [8, 9]].every(([a, b]) => pairs.some(game =>
         (week > through || finalGame(game)) && game.sides.includes(ranked[a].id) && game.sides.includes(ranked[b].id)))) customWeeks.push(week);
     }
@@ -273,17 +307,21 @@ async function loadSeasonResults(data: LeagueData, league: League) {
   const start = validWeek(league.settings.start_week) ? league.settings.start_week : 1;
   const end = league.status === "complete" ? through : 18;
   const weekNumbers = Array.from({ length: Math.max(0, end - start + 1) }, (_, index) => start + index);
-  const bracket = await client.get(`league/${id}/winners_bracket`, list(bracketCheck), league.status === "complete" ? 900 : 60);
+  const [bracket, consolation] = await draws(id);
   const results: ApiResult<Matchup[]>[] = [];
   for (let i = 0; i < weekNumbers.length; i += 6) {
     results.push(...await Promise.all(weekNumbers.slice(i, i + 6).map(week =>
       client.get(`league/${id}/matchups/${week}`, list(matchupCheck), week < through || league.status === "complete" ? 900 : 60))));
   }
   const rosterIds = new Set(data.teams.map(team => team.id));
-  const weeks = results.map((source, index) => ({
-    week: weekNumbers[index], source,
-    games: seasonGames(league, data.state.data, weekNumbers[index], source.data ?? [], rosterIds),
-  }));
+  const weeks = results.map((source, index) => {
+    const week = weekNumbers[index];
+    const start = league.settings.playoff_week_start;
+    const slate = validWeek(start) && week >= start ? bracketRows(week - start + 1, source.data ?? [],
+      bracket.data ?? [], consolation.data ?? [], rosterIds) : null;
+    const games = seasonGames(league, data.state.data, week, slate?.rows ?? source.data ?? [], rosterIds, slate);
+    return { week, source, games, byes: slate?.byes, completeDraw: slate ? slate.complete && !bracket.error && !consolation.error : undefined };
+  });
   const final = weeks.flatMap(week => week.games).filter(finalGame);
   const regular = final.filter(game => game.phase === "regular");
   const playoffStart = league.settings.playoff_week_start;
@@ -293,7 +331,7 @@ async function loadSeasonResults(data: LeagueData, league: League) {
   const qualifierIds = new Set(playoffStarted ? decided.flatMap(game => [game.w!, game.l!]) : []);
   return {
     data, league, weeks, final, regular, bracket: bracket.data ?? [], playoff, qualifierIds, uncertain: data.uncertain,
-    sources: [...data.sources, bracket, ...results],
+    sources: [...data.sources, bracket, consolation, ...results],
   };
 }
 export type SeasonResults = Awaited<ReturnType<typeof loadSeasonResults>>;

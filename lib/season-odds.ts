@@ -172,6 +172,15 @@ export function simulateSeason(model: Model, seed: number, postseason: Postseaso
   for (const key of ["champion", "finalist", "bye"] as const) certified[key] =
     Object.fromEntries(Object.entries(certified.playoffs ?? {}).filter(([, p]) => p === 0));
   if (fixedSeeds && active) certified.bye = markets.bye;
+  if (active && fixedSeeds) {
+    for (const game of postseason.bracket) {
+      if (game.p != null || !bracketDecided(game) || game.r >= rounds) continue;
+      const end = postseason.start + postseason.lengths.slice(0, game.r).reduce((a, b) => a + b, 0) - 1;
+      if (end > postseason.through) continue;
+      certified.champion![game.l!] = 0;
+      certified.finalist![game.l!] = 0;
+    }
+  }
   const final = postseason?.bracket.find(game => game.p === 1 && game.r === rounds);
   if (active && fixedSeeds && final?.t1 && final.t2 && postseason.through >=
     postseason.start + postseason.lengths.slice(0, -1).reduce((sum, n) => sum + n, 0) - 1) {

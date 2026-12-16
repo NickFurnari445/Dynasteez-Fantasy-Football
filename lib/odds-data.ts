@@ -1,32 +1,67 @@
 import "server-only";
 import { cache } from "react";
+import path from "node:path";
 import { hash } from "node:crypto";
 import { getCurrentLeagueData, getCurrentSeasonOdds, getLeagueResults, getNflWeek, getPlayers, getWeeklyMatchups, oddsModelVersion } from "./sleeper";
 import { lastScored, seasonGames, validWeek } from "./league-results";
 import { nflGameStatus, nflTeamCode } from "./nfl-week";
 import { startingSlots, type PregamePlayers } from "./newsletter-lineup";
-import { snapshotStore } from "./odds-history";
+import { archiveTeams, snapshotStore, weeklyStore } from "./odds-history";
 import { scoringStats } from "./playoff-odds";
 import { historicalDeviation, lineupTotal, simulateWeekly, starterProjection, type PlayerProfile, type WeeklyProfile } from "./weekly-odds";
 
-const history = snapshotStore(process.env.ODDS_HISTORY_DIRECTORY);
+const localDirectory = process.env.ODDS_HISTORY_DIRECTORY ?? path.join(process.cwd(), ".dynasteez-odds");
+export const history = snapshotStore(localDirectory);
+export const weeklyHistory = weeklyStore(localDirectory, process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_ROLE_KEY);
+
+export async function captureFutures() {
+  if (!weeklyHistory.enabled) throw new Error("Missing snapshot storage");
+  const data = await getCurrentLeagueData();
+  const league = data.league.data;
+  const state = data.state.data;
+  if (!league || !state || data.league.error || data.users.error || data.rosters.error || data.state.error)
+    throw new Error("League data unavailable");
+  const week = state.week;
+  const start = league.settings.playoff_week_start;
+  const last = start + Math.ceil(Math.log2(league.settings.playoff_teams)) - 1;
+  if (league.status !== "in_season" || state.season_type !== "regular" || state.season !== league.season ||
+    !validWeek(week) || !validWeek(start) || week > last || week !== lastScored(league) + 1 ||
+    week <= (league.settings.start_week ?? 1)) return "outside capture window";
+  if ((await weeklyHistory.list(league.league_id, league.season)).some(row => row.week === week)) return "already captured";
+  const [nfl, model, results] = await Promise.all([getNflWeek(league.season, week, false), getCurrentSeasonOdds(), getLeagueResults()]);
+  const season = results.seasons.find(row => row.league.league_id === league.league_id);
+  const prior = season?.weeks.find(row => row.week === week - 1);
+  const slate = season?.weeks.find(row => row.week === week);
+  const futures = model?.futures;
+  if (!nfl?.games.length || nfl.sources[0].error || !futures?.markets.champion || !prior?.games.length ||
+      prior.source.error || prior.games.some(game => game.status !== "final") || prior.completeDraw === false ||
+      !slate?.games.length || slate.source.error || slate.completeDraw === false ||
+      (week >= start && (!futures.seedsConfirmed || !season?.bracket.length)))
+    throw new Error("Waiting for verified results, draw and markets");
+  if (!nfl.games.every(game => nflGameStatus(game.status) === "Upcoming" && Date.parse(game.date) > Date.now())
+      || slate.games.some(game => game.status !== "upcoming")) return "pregame window closed";
+  // A missing optional lineup feed must never block a verified futures snapshot.
+  const weekly = await getWeeklyView(week, true).catch(() => null);
+  const pregame = weekly?.pregamePlayers ? { players: weekly.pregamePlayers, lines: weekly.result?.lines ?? {} } : undefined;
+  if (nfl.games.some(game => Date.parse(game.date) <= Date.now())) return "pregame window closed";
+  const saved = await weeklyHistory.save({ league: league.league_id, season: league.season, week, version: oddsModelVersion,
+    at: new Date().toISOString(), futures, pregame, teams: archiveTeams(data.teams, futures) });
+  return saved ? "captured" : "already captured";
+}
+
 const weeklyCache = new Map<string, ReturnType<typeof simulateWeekly>>();
 
 export const getFuturesView = cache(async () => {
   const data = await getCurrentLeagueData();
   const league = data.league.data;
   const result = await getCurrentSeasonOdds();
-  let snapshots: Awaited<ReturnType<typeof history.list>> = [];
-  let storageAvailable = history.enabled;
+  let snapshots: Awaited<ReturnType<typeof weeklyHistory.list>> = [];
+  let storageAvailable = weeklyHistory.enabled;
   if (league && storageAvailable) {
     try {
-      const week = lastScored(league);
-      snapshots = await history.list(league.league_id, league.season, oddsModelVersion);
-      if (result?.futures && validWeek(week) && !snapshots.some(snapshot => snapshot.week === week)) {
-        await history.save({ league: league.league_id, season: league.season, week, version: oddsModelVersion,
-          at: new Date().toISOString(), futures: result.futures });
-        snapshots = await history.list(league.league_id, league.season, oddsModelVersion);
-      }
+      snapshots = (await weeklyHistory.list(league.league_id, league.season)).map(snapshot => ({
+        ...snapshot, pregame: undefined,
+      }));
     } catch (error) {
       storageAvailable = false;
       console.warn("[Odds Center] Snapshot storage unavailable", error);
@@ -52,7 +87,10 @@ export const getWeeklyView = cache(async (requested?: number, capturePlayers = f
     pregamePlayers: undefined as PregamePlayers | undefined };
   if (!league || week === null || !weeks.includes(week)) return { ...base, games: [] };
   const source = await getWeeklyMatchups(league.league_id, week);
-  let games = seasonGames(league, data.state.data, week, source.data ?? [], new Set(data.teams.map(team => team.id)));
+  const results = week >= league.settings.playoff_week_start ? await getLeagueResults() : null;
+  let games = results
+    ? results.seasons.find(item => item.league.league_id === league.league_id)?.weeks.find(item => item.week === week)?.games ?? []
+    : seasonGames(league, data.state.data, week, source.data ?? [], new Set(data.teams.map(team => team.id)));
   const through = lastScored(league);
   if (history.enabled) {
     base.archived = await history.getPregame(league.league_id, league.season, oddsModelVersion, week).catch(error => {

@@ -27,7 +27,9 @@ async function main() {
   }
   const [league, rosters, users] = await Promise.all(['', '/rosters', '/users'].map(suffix => snapshot(`league/${leagueId}${suffix}`)));
   assert.ok(home.includes(league.name));
-  assert.ok(home.includes(`WEEK ${league.settings.leg}`));
+  const state = await snapshot('state/nfl');
+  const display = league.status === 'in_season' && state.season === league.season && state.week === league.settings.last_scored_leg + 1 ? state.week : league.settings.leg;
+  assert.ok(home.includes(`WEEK ${display}`));
   assert.equal(rosters.length, 10);
   const managerNames = {
     antbennett10:'Anthony Bennett', bdempseynh:'Blake Dempsey', bobthebuilderdoes69:"Jack O'Neill",
@@ -56,7 +58,7 @@ async function main() {
     assert.ok(team.includes('Confirmed available draft picks'));
     assert.ok(!team.includes('name unavailable'), `Player directory resolved roster ${roster.roster_id}`);
   }
-  const matchups = await snapshot(`league/${leagueId}/matchups/${league.settings.leg}`);
+  const matchups = await snapshot(`league/${leagueId}/matchups/${display}`);
   for(const matchup of matchups) {
     const score = matchup.custom_points ?? matchup.points;
     if (score != null) assert.ok(home.includes(score.toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2})), `Actual score for roster ${matchup.roster_id}`);
@@ -75,7 +77,6 @@ async function main() {
   assert.ok(power.includes('52.9%') && power.includes('47.1%'));
   assert.equal((power.match(/class="ranking-explanation"/g) ?? []).length, rosters.length);
   const schedule = await page('/this-week');
-  const state = await snapshot('state/nfl');
   if (state.season_type === 'regular' && state.week < league.settings.playoff_week_start) {
     assert.ok(schedule.includes(`Week ${state.week} matchup`));
     assert.equal((schedule.match(/class="panel matchup-card"/g) ?? []).length, rosters.length / 2);
@@ -83,9 +84,16 @@ async function main() {
   const prior = await page(`/this-week?week=${league.settings.last_scored_leg}`);
   assert.ok(prior.includes('won by'));
   const records = await page(`/records?season=${league.season}&phase=regular`);
-  for (const label of ['Highest weekly score', 'Lowest weekly score', 'Closest game', 'Biggest blowout', 'Largest margin of defeat', 'Seasonal awards']) {
+  for (const label of ['Highest weekly score', 'Lowest weekly score', 'Closest game', 'Biggest blowout', 'Seasonal awards']) {
     assert.ok(records.includes(label), `Record book includes ${label}`);
   }
+  assert.ok(!records.includes('Largest margin of defeat'));
+  assert.ok((records.match(/class="blowout-side"/g) ?? []).length >= 2);
+  assert.ok(!prior.includes('0 of the other -1'));
+  const odds = await page('/odds-center');
+  const tabs = odds.split('aria-label="Odds Center sections">')[1].split('</nav>')[0];
+  assert.equal((tabs.match(/<a /g) ?? []).length, 2);
+  assert.ok(tabs.includes('Futures') && tabs.includes('Odds History'));
   const pairedScores = new Map();
   const holderName = id => {
     const roster = rosters.find(entry => entry.roster_id === id);
@@ -105,7 +113,7 @@ async function main() {
     }));
   }
   const recordScores = [...records.matchAll(/<p>[^<]+ · (\d{4}) Week (\d+)<\/p><p>Final score: ([^<]+)<\/p>/g)];
-  assert.ok(recordScores.length >= 5, 'Each single-matchup record category displays a final score');
+  assert.ok(recordScores.length >= 3, 'Each single-team record category displays a final score');
   for (const [, year, week, score] of recordScores) {
     assert.equal(year, league.season);
     assert.ok(pairedScores.get(+week)?.includes(score), `Week ${week} final score matches the Sleeper pairing: ${score}`);

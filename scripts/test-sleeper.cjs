@@ -282,16 +282,14 @@ test('power formula weights tie-adjusted win rate and normalized PPG', () => {
 test('single-game records preserve real zeroes, cents, and co-record holders', () => {
   const scores = [final(1, 120.03, 120.02), final(2, 0, 100), final(3, 120.03, 120.03)];
   assert.equal(results.margin(scores[0]), 0.01);
-  const [high, low, close, blowout, defeat] = results.gameRecords(scores);
+  const [high, low, close, blowout] = results.gameRecords(scores);
   assert.equal(high.length, 3);
   assert.equal(low[0].value, 0);
   assert.equal(close[0].value, 0.01);
   assert.equal(blowout[0].id, 2);
   assert.equal(blowout[0].value, 100);
-  assert.equal(defeat[0].id, 1);
-  assert.equal(defeat[0].opponent, 2);
-  assert.equal(defeat[0].game, blowout[0].game);
-  assert.deepEqual(defeat[0].game.scores, [0, 100]);
+  assert.equal(blowout[0].opponent, 1);
+  assert.equal(results.gameRecords(scores).length, 4);
 });
 
 test('season awards wait for complete coverage and comeback waits for the season to finish', () => {
@@ -638,4 +636,79 @@ test('completed season uses actual published bracket and rejects incomplete or u
   });
   assert.equal(confirmedPlayoffOdds(fixed, 2, [1]), null);
   assert.equal(confirmedPlayoffOdds(fixed, 2, [1, 5]), null);
+});
+
+test('brackets replace weekly placeholders, preserve scores, resolve only published results and exclude byes', () => {
+  const seeds = [8,5,7,2,6,1,3,9,4,10];
+  const rows = seeds.map((roster_id,i) => ({ roster_id, matchup_id:Math.floor(i/2), points:100+i }));
+  const winners = [{r:1,m:1,t1:2,t2:6},{r:1,m:2,t1:1,t2:7},
+    {r:2,m:3,t1:8,t2_from:{w:1}},{r:2,m:4,t1:5,t2_from:{w:2}},
+    {r:2,m:5,p:5,t1_from:{l:1},t2_from:{l:2}}];
+  const losers = [{r:1,m:1,t1:3,t2:9},{r:1,m:2,t1:10,t2:4}];
+  const resolve = round => results.bracketRows(round, rows, winners, losers, new Set(seeds));
+  const slate = resolve(1);
+  assert.deepEqual(slate.byes,[8,5]);
+  const games = results.seasonGames({settings:{playoff_week_start:15,last_scored_leg:15}},null,15,slate.rows,new Set(seeds));
+  assert.deepEqual(games.map(g=>g.sides.map(id=>seeds.indexOf(id)+1).sort((a,b)=>a-b)),[[4,5],[3,6],[7,8],[9,10]]);
+  assert.deepEqual(games[0].scores,[103,104]);
+  assert.equal(resolve(2).rows.length,0);
+  Object.assign(winners[0],{w:2,l:6});
+  Object.assign(winners[1],{w:7,l:1});
+  assert.deepEqual(resolve(2).rows.map(row=>row.roster_id),[8,2,5,7,6,1]);
+  assert.match(resolve(2).labels.get(3),/Placement/);
+});
+
+test('luck counts strict comparisons, skips incomplete boards and ignores bye rows', () => {
+  const { matchupLuck, recap } = require(path.join(directory,'weekly-editorial.js'));
+  const board = [145,152,148,120,119,118,100,91,90,0].map((score,id)=>({id,score}));
+  assert.deepEqual(matchupLuck(board,0),{beaten:7,ahead:2,total:9});
+  assert.deepEqual(matchupLuck(board.slice(0,8),0),{beaten:5,ahead:2,total:7});
+  board[1].score=145;
+  assert.deepEqual(matchupLuck(board,0),{beaten:7,ahead:1,total:9});
+  assert.equal(matchupLuck([],0),null);
+  board[2].score=null;
+  assert.equal(matchupLuck(board,0),null);
+  const season=editorialFixture();
+  const week=season.weeks[0];
+  assert.doesNotMatch(recap(season,week.games[0]).body,/-1 teams|other -1/);
+  season.data.teams.push({id:5,name:'Bye A'},{id:6,name:'Bye B'});
+  season.league.total_rosters=6;
+  week.completeDraw=true;
+  week.byes=[5,6];
+  week.games.forEach(game=>game.phase='playoff');
+  week.games[0].scores=[160,150];
+  const edition=buildEdition(season,2);
+  assert.match(edition.recaps[0].body,/2 of the other 3/);
+  assert.equal(new Set(edition.recaps.map(row=>row.headline)).size,2);
+  week.games[1].status='live';
+  assert.doesNotMatch(buildEdition(season,2).recaps[0].body,/of the other|other -1/);
+});
+
+test('canonical archives freeze identities, odds, status and seed prices across model versions',async()=>{
+  const {weeklyStore,archiveTeams}=require(path.join(directory,'odds-history.js'));
+  const root=path.join(directory,'canonical');
+  const futures={markets:{champion:{3:.4},playoffs:{3:1}},certified:{playoffs:{3:1}},seeds:[{3:0}],seedsConfirmed:true};
+  const teams=archiveTeams([{id:3,name:'Original',manager:'A'}],futures);
+  const snapshot={league:'123',season:'2026',week:15,at:'2026-12-15T15:00:00Z',version:'1',teams,futures};
+  assert.equal(await weeklyStore(root).save(snapshot),true);
+  assert.equal(await weeklyStore(root).save({...snapshot,version:'2',teams:{}}),false);
+  const [saved]=await weeklyStore(root).list('123','2026');
+  assert.equal(saved.teams[3].name,'Original');
+  assert.equal(saved.teams[3].quotes.champion.odds,'+150');
+  assert.equal(saved.teams[3].quotes.playoffs.status,'Clinched');
+  assert.equal(saved.teams[3].quotes['seed-1'].status,'Eliminated');
+  const db=new Map();
+  const api=async(url,init)=>{
+    if(init.method==='GET')return Response.json([...db.values()]);
+    assert.equal(init.headers.Prefer,'resolution=ignore-duplicates,return=representation');
+    const row=JSON.parse(init.body);
+    const key=[row.league,row.season,row.week].join('/');
+    if(db.has(key))return Response.json([]);
+    db.set(key,row);
+    return Response.json([row]);
+  };
+  const remote=()=>weeklyStore(undefined,'https://storage.invalid','test',api);
+  assert.equal(await remote().save(snapshot),true);
+  assert.equal(await remote().save({...snapshot,teams:{}}),false);
+  assert.deepEqual(await remote().list('123','2026'),[saved]);
 });

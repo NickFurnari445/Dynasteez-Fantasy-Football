@@ -675,3 +675,7 @@ td .team-avatar, .schedule-side .team-avatar { margin-inline-end: 8px; }
   .standings-table :is(th, td):nth-child(2) { left: var(--rank-width); box-shadow: 2px 0 0 var(--border); }
   .standings-identity .team-avatar { width: 26px; height: 26px; }
 }
+
+.blowout-side {display:flex;align-items:center;justify-content:space-between;gap:8px;padding:9px;margin-top:6px;background:#fff4eb;border-left:4px solid #ed7629;overflow-wrap:anywhere}
+.blowout-side:first-of-type {background:#f5edff;border-color:#6728a8}
+.blowout-side .record-holder {min-width:0}

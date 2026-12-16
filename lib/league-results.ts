@@ -1,9 +1,10 @@
 import { groupMatchups, matchupScore } from "./sleeper-model";
 import type { League, Matchup, NflState, Team } from "./sleeper-types";
 
-export type BracketGame = { r: number; m: number; p?: number | null; t1?: number | null; t2?: number | null; w?: number | null; l?: number | null };
+type Origin = { w?: number; l?: number };
+export type BracketGame = { t1_from?: Origin; t2_from?: Origin; r: number; m: number; p?: number | null; t1?: number | null; t2?: number | null; w?: number | null; l?: number | null };
 export type Game = {
-  week: number; id: string; phase: "regular" | "playoff" | "unknown";
+  bracket?: string; advanced?: number; week: number; id: string; phase: "regular" | "playoff" | "unknown";
   status: "upcoming" | "live" | "final" | "pending";
   sides: [number, number]; scores: [number | null, number | null];
 };
@@ -23,7 +24,8 @@ export const margin = (g: Result) => Math.abs(scoreCents(g.scores[0]) - scoreCen
 export const lastScored = (league: League) => validWeek(league.settings.last_scored_leg) ? league.settings.last_scored_leg : 0;
 export const validWeek = (week: unknown): week is number => typeof week === "number" && Number.isInteger(week) && week >= 1 && week <= 18;
 
-export function seasonGames(league: League, state: NflState | null, week: number, entries: Matchup[], rosterIds: Set<number>): Game[] {
+export function seasonGames(league: League, state: NflState | null, week: number, entries: Matchup[], rosterIds: Set<number>,
+  draw?: ReturnType<typeof bracketRows> | null): Game[] {
   const playoffStart = league.settings.playoff_week_start;
   const phase = validWeek(playoffStart) ? week < playoffStart ? "regular" : "playoff" : "unknown";
   const ids = entries.map(entry => entry.roster_id);
@@ -41,7 +43,12 @@ export function seasonGames(league: League, state: NflState | null, week: number
       ? scores.every(score => score !== null) && hasScoring ? "final" : "pending"
       : started ? hasScoring ? "live" : week === activeWeek ? "upcoming" : "pending"
       : league.status === "complete" ? "pending" : "upcoming";
-    return [{ id, week, phase, status, sides: [a.roster_id, b.roster_id], scores }];
+    const game: Game = { id, week, phase, status, sides: [a.roster_id, b.roster_id], scores };
+    if (draw && a.matchup_id !== null) {
+      game.bracket = draw.labels.get(a.matchup_id);
+      game.advanced = draw.decisions.get(a.matchup_id);
+    }
+    return [game];
   });
 }
 
@@ -116,8 +123,7 @@ export function gameRecords(games: Result[]) {
     return rows.filter(row => row.value === value);
   };
   const blowouts = extremes(victories, true);
-  const defeats = blowouts.map(row => ({ ...row, id: row.opponent, opponent: row.id }));
-  return [extremes(performances, true), extremes(performances, false), extremes(victories, false), blowouts, defeats];
+  return [extremes(performances, true), extremes(performances, false), extremes(victories, false), blowouts];
 }
 
 export function regularSeasonComplete(league: League, teams: Team[], results: Result[]) {
@@ -160,3 +166,48 @@ export function seasonAwards(league: League, teams: Team[], regular: Result[], q
   };
 }
 
+// The weekly feed can retain the regular schedule even after a commissioner edits the draw.
+export function bracketRows(round: number, entries: Matchup[], winners: BracketGame[], losers: BracketGame[], ids: Set<number>) {
+  const rows: Matchup[] = [];
+  const labels = new Map<number, string>();
+  const decisions = new Map<number, number>();
+  const used = new Set<number>();
+  let complete = winners.length > 0 && (ids.size <= 6 || losers.length > 0);
+  for (const draw of [winners, losers]) {
+    const side = (id?: number | null, from?: Origin) => {
+      if (id != null) return id;
+      const prior = draw.find(g => g.r < round && g.m === (from?.w ?? from?.l));
+      if (prior && bracketDecided(prior)) return from?.w != null ? prior.w : prior.l;
+    };
+    for (const game of draw.filter(g => g.r === round)) {
+      const a = side(game.t1, game.t1_from);
+      const b = side(game.t2, game.t2_from);
+      if (!a || !b || a === b || !ids.has(a) || !ids.has(b) || used.has(a) || used.has(b)) {
+        complete = false;
+        continue;
+      }
+      const key = labels.size + 1;
+      if (bracketDecided(game)) decisions.set(key, game.w!);
+      labels.set(key, draw === losers ? 'Consolation' + (game.p ? ' · Place ' + game.p : '')
+        : game.p === 1 ? 'Championship final' : game.p ? 'Placement · Place ' + game.p : 'Championship playoffs');
+      for (const roster_id of [a, b]) {
+        used.add(roster_id);
+        const matching = entries.filter(row => row.roster_id === roster_id);
+        rows.push({ ...(matching.length === 1 ? matching[0] : {}), roster_id, matchup_id: key });
+      }
+    }
+  }
+  const byes = new Set<number>();
+  if (round === 1) {
+    const opening = new Set(winners.filter(g => g.r === 1).flatMap(g => [g.t1, g.t2]));
+    if (opening.size === 4 && !opening.has(null) && !opening.has(undefined)) {
+      for (const g of winners.filter(g => g.r === 2 && !g.p)) {
+        for (const id of [g.t1, g.t2]) if (id && ids.has(id) && !used.has(id) && !opening.has(id)) byes.add(id);
+      }
+    }
+    if (byes.size !== 2) byes.clear();
+    for (const roster_id of byes) rows.push({ roster_id, matchup_id: null });
+    complete &&= used.size + byes.size === ids.size;
+  }
+  return { rows, labels, decisions, complete, byes: [...byes] };
+}

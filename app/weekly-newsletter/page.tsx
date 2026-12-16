@@ -35,6 +35,7 @@ function Story({ season, game, headline, body, records, isRecap, featured, line,
   const winner = final ? winnerIndex(final) : null;
   return <article className={`panel edition-story${featured ? " edition-featured" : ""}`}>
     {featured && <p className="edition-tag">Game of the Week</p>}
+    {game.bracket && <p className="edition-tag">{game.bracket}</p>}
     <h3>{headline}</h3>
     <div className="edition-sides">{game.sides.map((id, i) => {
       const team = season.data.teams.find(entry => entry.id === id);
@@ -153,7 +154,7 @@ async function EditionPage({ searchParams }: Props) {
         {edition.previews.length ? <div className="edition-grid">{edition.previews.map(story =>
           <Story key={story.game.id} season={season} {...story} records={records} archive={archive}/>)}</div> :
           <Empty>{seasonOver ? "The season is complete. The archive will remain available as Dynasteez rolls into its next season." : "Sleeper has yet to publish paired matchups for this week."}</Empty>}
-        {!!edition.byes.length && <p className="section-note">Bye or no opponent assigned · {edition.byes.join(", ")}.</p>}
+        {!!edition.byes.length && <p className="section-note">First-round byes · {edition.byes.join(", ")}.</p>}
       </section>
       <footer className="edition-closing"><p>{edition.closing}</p></footer>
     </div>

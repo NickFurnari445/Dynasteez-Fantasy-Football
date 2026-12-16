@@ -10,7 +10,7 @@ import type { WeeklyLine, WeeklyResult } from "./weekly-odds";
 export type EditorialSeason = {
   league: League;
   data: { teams: Team[]; uncertain: Set<number> };
-  weeks: { week: number; games: Game[]; source: { data: Matchup[] | null } }[];
+  weeks: { byes?: number[]; completeDraw?: boolean; week: number; games: Game[]; source: { data: Matchup[] | null } }[];
   final: Result[];
 };
 
@@ -51,6 +51,7 @@ export function weeklyStandings(season: EditorialSeason, through: number) {
 
 type Standing = ReturnType<typeof weeklyStandings>[number];
 export type NewsletterEvidence = {
+  trades?: Record<string, number>;
   previewLines?: WeeklyResult["lines"];
   recapLines?: WeeklyResult["lines"];
   previewPlayers?: PregamePlayers;
@@ -195,7 +196,7 @@ function race(season: EditorialSeason, standings: Standing[], through: number, e
       !!(strict && ahead >= spots);
     const qualified = confirmed === true || certified === 1 || odds?.status === "clinched" || odds?.status === "qualified" ||
       !!(strict && canCatch < spots);
-    const bye = !!(standard && byes && ((scheduled && canCatch < byes) ||
+    const bye = !!(standard && byes && ((left <= 0 && season.weeks.find(row => row.week === season.league.settings.playoff_week_start)?.byes?.includes(id)) || (scheduled && canCatch < byes) ||
       (evidence.futures?.seedsConfirmed && evidence.futures.seeds.slice(0, byes).some(seed => seed[id] === 1))));
     const probability = confirmed !== undefined ? Number(confirmed) :
       evidence.futures?.markets.playoffs?.[id] ?? (odds ? odds.percent / 100 : undefined);
@@ -324,7 +325,9 @@ function positionalAngle(group: Starter[], players: Players | null | undefined,
   const names = list.format(best.entries.map(entry => namedPlayer(players, entry.id)));
   const rooms: Record<string, string> = { QB: "quarterback", RB: "running back", WR: "receiver" };
   const room = rooms[best.position] ?? best.position;
-  const delivery = writer.structure(key, ["position-room", "position-players", "position-points"]);
+  const delivery = writer.structure(key, ["position-room", "position-players", "position-points", "position-draft", "position-combo"]);
+  if (delivery === "position-draft") return `All that draft prep just to watch ${names} put up ${score(best.total)} on you.`;
+  if (delivery === "position-combo") return `${score(best.total)} from the ${room} spots alone. Take a bow, ${names}.`;
   if (delivery === "position-room") return `The ${room} room did its part. ${names} were good for ${score(best.total)} between them.`;
   if (delivery === "position-players") return `${names} made life a lot easier with ${score(best.total)} between them.`;
   return `There’s ${score(best.total)} right there from the ${room} room, courtesy of ${names}.`;
@@ -343,8 +346,11 @@ function standingsAngle(season: EditorialSeason, game: Result, winner: number, b
   if (old && next && spots && game.phase === "regular") {
     const early = race(season, before, game.week - 1, { futures: evidence.priorFutures });
     const late = race(season, after, game.week, evidence);
-    if (late[id]?.bye && !early[id]?.bye) return `That also locks up a first-round bye for ${label(season, id)}.`;
-    if (late[id]?.qualified && !early[id]?.qualified) return `${label(season, id)} gets to stop worrying about getting in. That clinches a playoff spot.`;
+    if (late[id]?.bye && !early[id]?.bye) return `First round off for ${label(season, id)}. Enjoy the stress-free Sunday.`;
+    if (late[id]?.qualified && !early[id]?.qualified) {
+      if (evidence.officialPlayoffs?.[id]) return `${label(season, id)} is in as the No. ${next.rank} seed.`;
+      return `${label(season, id)} has a playoff spot locked up.`;
+    }
     if (late[loserId]?.eliminated && early[loserId] && !early[loserId]?.eliminated)
       return `${label(season, loserId)} is officially out of the playoff race.`;
     if (old.rank > spots && next.rank <= spots) return `That gets ${label(season, id)} above the cut at No. ${next.rank}.`;
@@ -392,12 +398,31 @@ function compose(writer: Writer, key: string, angles: Angle[], result: string, f
   return { headline, body };
 }
 
+export function matchupLuck(board: Score[], id: number) {
+  const own = board.find(row => row.id === id);
+  if (!own || board.length < 4 || new Set(board.map(row => row.id)).size !== board.length ||
+      board.some(row => !Number.isFinite(row.score))) return null;
+  const others = board.filter(row => row.id !== id);
+  const beaten = others.filter(row => scoreCents(row.score) < scoreCents(own.score)).length;
+  const ahead = others.filter(row => scoreCents(row.score) > scoreCents(own.score)).length;
+  return { beaten, ahead, total: others.length };
+}
+
+export function byeNames(season: EditorialSeason, week: number) {
+  const slate = season.weeks.find(row => row.week === week);
+  const standings = weeklyStandings(season, week - 1);
+  return slate?.byes ? slate.byes.map(id => {
+    const rank = standingsAt(standings, id)?.rank;
+    return (rank ? '#' + rank + ' ' : '') + teamName(season, id);
+  }).sort() : (slate?.source.data ?? []).filter(row => row.matchup_id === null).map(row => teamName(season, row.roster_id));
+}
+
 export function recap(season: EditorialSeason, game: Result, players?: Players | null, rows: Matchup[] = [],
   before = weeklyStandings(season, game.week - 1), after = weeklyStandings(season, game.week),
   board: Score[] = [], complete = false, evidence: Evidence = {}, history = historicalSamples(season, game.week),
   writer = editionWriter(seed(season, game, "recap"))): Story {
   const winner = winnerIndex(game);
-  const teams = game.sides.map(id => teamName(season, id));
+  const teams = game.sides.map(id => season.data.teams.find(team => team.id === id)?.name ?? teamName(season, id));
   const names = game.sides.map(id => manager(season, id));
   const key = seed(season, game, "story");
   if (winner === null) {
@@ -420,9 +445,9 @@ export function recap(season: EditorialSeason, game: Result, players?: Players |
   const bench = [loser, winner].map(i => lineupAngle(season, game, i,
     rows.find(row => row.roster_id === game.sides[i]), players, evidence.recapPlayers))
     .sort((a, b) => (b?.priority ?? 0) - (a?.priority ?? 0))[0];
-  const beaten = complete ? board.filter(row => scoreCents(row.score) < scoreCents(lost)).length : 0;
-  const winBeaten = complete ? board.filter(row => scoreCents(row.score) < scoreCents(won)).length : 0;
-  const lowest = complete && board.length >= 4 && board.filter(row => !game.sides.includes(row.id)).every(row => row.score > won);
+  const unlucky = complete && matchupLuck(board, game.sides[loser]);
+  const lucky = complete && matchupLuck(board, game.sides[winner]);
+  const lowest = lucky && lucky.ahead === lucky.total - 1;
   const current = standingsAt(after, game.sides[winner]);
   const previous = standingsAt(before, game.sides[winner]);
   const spots = cutoff(season);
@@ -448,22 +473,30 @@ export function recap(season: EditorialSeason, game: Result, players?: Players |
 
   if (bench && bench.priority >= 4) {
     title(bench.pattern, bench.headline);
-    opening = `The result says ${win}, ${final}. The lineup card is where this gets interesting: ${bench.copy}`;
+    opening = pick(key, [
+      `${bench.copy} That’s a rough way to read a ${final} win for ${win}.`,
+      `${win} gets the W, ${final}. Somebody take the lineup screen away from ${lose}. ${bench.copy}`,
+    ]);
     middle = [bench.quips && writer.observation(key + "lineup", bench.quips), credit].filter(Boolean).join(" ");
-  } else if (beaten > (board.length - 1) / 2) {
+  } else if (unlucky && unlucky.beaten > unlucky.total / 2) {
+    const { beaten, total } = unlucky;
     title("crowded-scoreboard", `${loseTeam} Bought the ${score(lost)}-Point Loss`);
     title("schedule-trap", `${loseTeam} Outscores ${beaten} Teams. The Schedule Has Other Ideas`);
     const delivery = writer.structure(key, ["costly-loss", "schedule-trap", "scoreboard-rank"]);
     opening = delivery === "costly-loss"
-      ? `How much does an L cost these days? For ${lose}, apparently ${score(lost)}. That beats ${beaten} of the other ${board.length - 1} teams, but ${win} put up ${score(won)} and happened to be the one name that mattered.`
+      ? `How much does an L cost these days? For ${lose}, apparently ${score(lost)}. That beats ${beaten} of the other ${total} teams, but ${win} put up ${score(won)} and happened to be the one name that mattered.`
       : delivery === "schedule-trap"
-        ? `A different draw changes the whole conversation for ${lose}: ${score(lost)} beats ${beaten} of the other ${board.length - 1}. Unfortunately the one score he actually had to beat was ${win}’s ${score(won)}.`
-        : `${win} won ${final}, which makes the rest of the scoreboard a fairly cruel read for ${lose}. He’d have beaten ${beaten} of the other ${board.length - 1} teams for the exact same work.`;
+        ? `A different draw changes the whole conversation for ${lose}: ${score(lost)} beats ${beaten} of the other ${total}. Unfortunately the one score he actually had to beat was ${win}’s ${score(won)}.`
+        : `${win} won ${final}, which makes the rest of the scoreboard a fairly cruel read for ${lose}. He’d have beaten ${beaten} of the other ${total} teams for the exact same work.`;
     middle = wasted && wasted.score >= 19
       ? `And before anyone asks what else ${lose} needed, ${player(wasted.id)} already handed over ${score(wasted.score)}. ${quip("wasted-overtime", `Was ${player(wasted.id)} supposed to clock in for the other team too?`, "schedule-receipt", `${player(wasted.id)} has every right to ask for a refund on those points.`)}`
       : credit;
     ending = ending || quip("expensive-return", "That is a lot of fantasy points to spend on the same thing last place gets for free.", "no-consolation", "The scoring column will remember. The win column has already moved on.");
-  } else if (crossesCut && current) {
+  } else if (star && star.score >= 22 && evidence.trades?.[star.id] === star.roster) {
+    title("trade-return", `${winTeam} Cashes In on the ${player(star.id)} Trade`);
+    opening = `Remember when ${win} traded for ${player(star.id)}? Well, ${lose} just got the full sales pitch. ${score(star.score)} from the new guy in a ${final} win.`;
+    middle = "";
+  } else if (crossesCut && current && !out) {
     title("move-cut", `${winTeam} Takes Playoff Spot No. ${current.rank}`);
     title("playoff-climb", `${winTeam} Rides ${star ? player(star.id) : "the Win"} Across the Cut`);
     const route = writer.structure(key, ["cut-score-first", "cut-stakes-first"]);
@@ -473,29 +506,59 @@ export function recap(season: EditorialSeason, game: Result, players?: Players |
     middle = wasted && wasted.score >= 19
       ? `Meanwhile, ${lose} got ${score(wasted.score)} from ${player(wasted.id)} and still lost by ${score(gap)}. ${quip("supporting-cast", `It takes a special supporting cast to make ${player(wasted.id)}’s line look like an administrative detail.`, "roster-memo", `${player(wasted.id)} appears to have read a different version of the assignment.`)}`
       : quip("cut-seat", `${win} has a chair above the cut now. I wouldn’t get too attached to the upholstery.`, "bubble-nerves", `Finally, ${win} gets to be the one refreshing the standings from the good side of the line.`);
-    ending = current.rank === spots ? `For now, ${win} has the last playoff seat. Everybody behind him can do their own math.` : "";
+    ending = context || (current.rank === spots ? `For now, ${win} has the last playoff seat. Everybody behind him can do their own math.` : "");
+  } else if (flop && flop.roster === game.sides[loser] && flop.drop > gap && flop.score <= 5 && !out) {
+    title("missing-star", `${loseTeam} Needed More Than ${score(flop.score)} From ${player(flop.id)}`);
+    const baseline = flop.projected === null ? "average in previous starts" : "pregame projection";
+    opening = `${lose} needed another ${score(gap)} just to tie ${win}. ${player(flop.id)}’s ${baseline} was ${score(flop.baseline)}. Actual contribution? ${score(flop.score)}. That one’s going to bother me and it’s not even my team.`;
+    middle = "";
+  } else if (out && gap < 35) {
+    title("knockout", `${loseTeam} Falls ${score(gap)} Points Short`);
+    opening = `${win} gets a ${final} win. ${lose} gets to start scouting rookies.`;
+    middle = wasted && wasted.score >= 25 ? `${player(wasted.id)} tried to keep this thing alive with ${score(wasted.score)}.` : credit;
   } else if (out || gap >= 35) {
     title(out ? "elimination" : "runaway", out ? `${loseTeam} Runs Out of Playoff Road` : `${winTeam} Leaves ${loseTeam} ${score(gap)} Points Back`);
     if (out) title("elimination-margin", `${score(gap)} Points and the Door Closes on ${loseTeam}`);
     title("runaway-margin", `${winTeam} Makes ${score(won)} Look Routine`);
-    const route = writer.structure(key, ["runaway-score", "runaway-margin"]);
+    const route = writer.structure(key, ["runaway-score", "runaway-margin", "mercy", "second-helping", "receipt-check"]);
+    const runner = winners[1];
+    const spare = star && runner ? gap - star.score - runner.score : 0;
     opening = wasted && wasted.score >= 30
-      ? `${lose} got ${score(wasted.score)} from ${player(wasted.id)} and still wound up ${score(gap)} points behind ${win}. If that sounds hard to do, the ${final} box score is right there.`
-      : route === "runaway-score"
-        ? `${win} wins ${final}, and I’m struggling to find a charitable way to put the ${score(gap)}-point difference.`
-        : `${lose} finished ${score(gap)} points back of ${win}. That’s the gap, in case the ${final} didn’t make it quite clear how much help he needed.`;
+      ? `${player(wasted.id)} dropped ${score(wasted.score)} for ${lose} and the final margin was still ${score(gap)} the wrong way. Somebody go check on him.`
+      : star && runner && spare > 0 && runner.score >= 15 && rows.every(row => row.custom_points == null)
+        ? `${win} could’ve spotted ${lose} every point from ${player(star.id)} and ${player(runner.id)} and still won by ${score(spare)}. That’s how bad ${final} was.`
+        : ({
+          "runaway-score": `${win} put up ${score(won)}. I’d ask ${lose} what went wrong, but we’ve only got one paragraph. Final was ${final}.`,
+          "runaway-margin": `A ${score(gap)}-point loss for ${lose}. At least nobody’s staying up for stat corrections on this one. ${win} takes it ${final}.`,
+          mercy: `Can we get a mercy rule on the agenda? ${win} just beat ${lose} by ${score(gap)}.`,
+          "second-helping": `Getting to ${score(lost)} would’ve been enough for ${win} to tie. Apparently the extra ${score(gap)} was personal.`,
+          "receipt-check": `${final}. I checked it twice for you, ${lose}. Yep, ${win} really did win by ${score(gap)}.`,
+        })[route];
     const support = position && wasted && wasted.score >= 30
       ? `One player can only do so much when ${win} gets production like this in return. ${position}` : credit;
-    middle = [support, wasted && wasted.score >= 30
+    middle = support || (wasted && wasted.score >= 30
       ? quip("wasted-stunt", `${player(wasted.id)} did everything short of asking to be counted twice.`, "wasted-backpay", `Imagine explaining this result to ${player(wasted.id)} and starting with “hear me out.”`)
-      : quip("lopsided-help", `${lose} could have used a second lineup. Preferably one a little less committed to the first lineup’s approach.`, "margin-understatement", `Calling it a rough week for ${lose} is being rather polite to the numbers.`)].filter(Boolean).join(" ");
+      : quip("lopsided-help", `${lose} could have used a second lineup. Preferably one a little less committed to the first lineup’s approach.`, "margin-understatement", `Calling it a rough week for ${lose} is being rather polite to the numbers.`));
     if (out) ending += " " + quip("elimination-homework", "At least the playoff math has stopped assigning homework.",
       "draft-season", `If ${lose} is opening a bracket now, I’d suggest the rookie draft board instead.`);
-  } else if (lowest || (complete && winBeaten <= 2 && board.filter(row => row.score > won).length > board.length / 2)) {
+  } else if (lucky && lucky.ahead > lucky.total / 2) {
     title("escape", lowest ? `${winTeam} Wins the Race to Second-Last` : `${winTeam} Gets Away With ${score(won)}`);
-    opening = `I’m happy for ${win}. I’m also looking at that ${score(won)} and wondering how much of the credit goes to the schedule. ${lowest ? "These were the two lowest scores in the league." : `It beats ${winBeaten} of the other ${board.length - 1} teams.`} One of them was ${lose}, so ${final} goes in as a win.`;
+    const route = writer.structure(key, ["receipt", "draw", "gift"]);
+    opening = route === "receipt"
+      ? `${win}, delete the league scoreboard and just screenshot the ${final} win. ${lucky.ahead} of the other ${lucky.total} lineups would’ve handed you an L.`
+      : route === "draw"
+        ? `${lose} managed to make ${score(won)} look like a good week. ${win} loses this thing against ${lucky.ahead} of ${lucky.total} opponents and somehow gets to talk trash.`
+        : `${win} owes ${lose} dinner. ${score(won)} was good enough for a win by ${score(gap)}, even with ${lucky.ahead} other teams scoring more.`;
     middle = [flop && flop.score <= 5 ? `${player(flop.id)} chipped in ${score(flop.score)}. Even in this matchup, I’m not sure “chipped in” is doing anybody favors.` : credit,
       quip("fine-print-win", "The standings record the result. Thankfully there’s no box for an explanation.", "softest-landing", "There are gentler ways to ask for a win, but apparently this one works.")].filter(Boolean).join(" ");
+  } else if (star && star.score >= 30 && star.score > gap && gap > 5) {
+    title("carry", `${winTeam} Gets ${score(star.score)} From ${player(star.id)}`);
+    opening = pick(key, [
+      `I’d love to give ${win} all the credit here, but ${player(star.id)} went nuclear. Take away those ${score(star.score)} points and ${lose} wins by ${score(star.score - gap)}.`,
+      `${lose} would’ve been fine with ${player(star.id)} having a decent week. Unfortunately for him, ${player(star.id)} decided on ${score(star.score)}. ${win} takes it ${final}.`,
+      `${player(star.id)} hung ${score(star.score)} on ${lose}. The entire margin was ${score(gap)}. I think we know who gets the game ball from ${win}.`,
+    ]);
+    middle = "";
   } else if (quiet.length >= 3 && (position || star)) {
     title("group-project", `${winTeam} Wins With ${quiet.length} Starters on Mute`);
     title("quiet-winners", `${winTeam} Gets ${quiet.length} Passenger Seats and a Win`);
@@ -513,7 +576,7 @@ export function recap(season: EditorialSeason, game: Result, players?: Players |
     if (upset || underdog) {
       title("upset", `${winTeam} Ruins ${loseTeam}’s Billing`);
       opening = `${upset ? `No. ${loseRank} against No. ${winRank} looked straightforward in the standings.` : `The Odds Center had ${win} as the underdog.`} That was before ${win} made it ${final} and gave ${lose} a result those numbers couldn’t explain away.`;
-      middle = [credit, quip("seeding-discount", "Turns out the better number next to your name is worth exactly nothing in the box score.", "upset-receipt", `${win} took one look at the billing and apparently decided to rewrite it.`)].filter(Boolean).join(" ");
+      middle = credit || quip("seeding-discount", "Turns out the better number next to your name is worth exactly nothing in the box score.", "upset-receipt", `${win} took one look at the billing and apparently decided to rewrite it.`);
     } else if (wasted && wasted.score >= 25) {
       title("wasted-star", `${player(wasted.id)} Gives ${loseTeam} ${score(wasted.score)} and Gets an L`);
       opening = `What else was ${player(wasted.id)} supposed to do for ${lose}? ${score(wasted.score)} points looks like more than enough of a contribution, right up until ${win} walks out with the ${final} win.`;
@@ -535,7 +598,11 @@ export function recap(season: EditorialSeason, game: Result, players?: Players |
     const extra = `${person} got ${score(flop.score)} from ${player(flop.id)}, down from ${score(flop.baseline)} on ${reference}. ${quip("numbers-doing-work", "The decimal places are doing a lot of work making that look like production.", "lineup-rent", `I’d have a hard time charging ${player(flop.id)} for taking up a whole starting spot there.`)}`;
     middle = extra;
   }
-  return { headline: writer.headline(options, `${winTeam} ${score(won)}, ${loseTeam} ${score(lost)}`),
+  if (game.bracket === "Consolation") ending = consolationStakes(game, before);
+  if (game.advanced === game.sides[winner] && game.bracket === "Championship playoffs")
+    ending = writer.phrase("title-race", `${win} moves on. ${lose} is out of the title race.`, `The trophy’s still in play for ${win}. ${lose} is playing for placement now.`);
+  if (game.advanced === game.sides[winner] && game.bracket === "Championship final") ending = `That’s the trophy for ${win}.`;
+  return { headline: writer.headline(options.filter(option => option.text.includes(winTeam) || option.text.includes(loseTeam)), `${winTeam} ${score(won)}, ${loseTeam} ${score(lost)}`),
     body: [opening, middle, ending].filter(Boolean).join(" ").replace(/ {2,}/g, " ").trim() };
 }
 
@@ -673,7 +740,22 @@ export function preview(season: EditorialSeason, game: Game, standings = weeklyS
     `${first} (${a.record}) gets ${second} (${b.record}).` : `${first} gets ${second} in Week ${game.week}.`;
   const status = game.status === "live" ? " Scoring is in progress." : "";
   const story = compose(writer, `preview/${game.id}`, angles, record, `${names.join(" vs. ")} in Week ${game.week}`);
-  return { ...story, line, body: story.body + status };
+  const stakes = consolationStakes(game, standings);
+  if (game.bracket && a && b) {
+    const ordered = [a,b].sort((x,y) => x.rank - y.rank);
+    story.headline = ordered.map(row => "#" + row.rank + " " + row.team.name).join(" vs. ");
+  }
+  return { ...story, line, body: [story.body + status, stakes].filter(Boolean).join(" ") };
+}
+
+function consolationStakes(game: Game, standings: Standing[]) {
+  if (game.bracket !== "Consolation" || standings.length !== 10) return "";
+  const seeds = game.sides.map(id => standingsAt(standings, id)?.rank);
+  if (seeds.includes(9) && seeds.includes(10))
+    return "Two weeks for the first pick. Lose the aggregate and you get pick No. 2 plus the last-place punishment.";
+  if (seeds.includes(7) && seeds.includes(8))
+    return "The two-week total decides who picks third and who has to wait until fourth.";
+  return "";
 }
 
 function leaders<T>(entries: T[], value: (entry: T) => number) {
@@ -719,10 +801,11 @@ export function buildEdition(season: EditorialSeason, week: number, players?: Pl
   const featured = [...games].sort((a, b) => margin(a) - margin(b) || combined(b) - combined(a) ||
     (wins.find(row => row.game === b)?.upset ?? 0) - (wins.find(row => row.game === a)?.upset ?? 0) || a.id.localeCompare(b.id))[0];
   const board = games.flatMap(game => game.sides.map((id, i) => ({ id, score: game.scores[i] })));
-  const complete = !!previous?.games.length && previous.games.every(finalGame) && rows.length === season.data.teams.length &&
-    rows.every(row => row.matchup_id === null || board.some(side => side.id === row.roster_id));
+  const complete = !!previous?.games.length && previous.games.every(finalGame) &&
+    new Set(board.map(row => row.id)).size === board.length &&
+    (previous.completeDraw ?? (board.length === season.data.teams.length));
   const history = historicalSamples(season, week - 1);
-  const fullBoard = complete && board.length === season.data.teams.length;
+  const fullBoard = complete && board.length >= 4;
   const recaps = games.map(game => ({ game, ...recap(season, game, players, rows, before, standings, board, fullBoard, evidence, history, writer) }));
   const schedule = upcoming?.games ?? [];
   const gameOfWeek = closestMatchup(season, schedule, standings, evidence);
@@ -734,7 +817,10 @@ export function buildEdition(season: EditorialSeason, week: number, players?: Pl
   const top = leaders(board, row => scoreCents(row.score));
   const blowout = leaders(wins, row => scoreCents(margin(row.game)));
   const close = leaders(games, game => -scoreCents(margin(game)));
-  const unlucky = leaders(wins, row => scoreCents(row.game.scores[row.loser]));
+  const unlucky = leaders(wins.filter(({ game, loser }) => {
+    const luck = matchupLuck(board, game.sides[loser]);
+    return luck && luck.beaten > luck.total / 2;
+  }), row => scoreCents(row.game.scores[row.loser]));
   const upsets = leaders(wins.filter(row => row.upset > 0), row => row.upset);
   const flops = complete ? games.flatMap(game => game.sides.flatMap((id, i) =>
     stumbles(starterScores(rows.filter(row => row.roster_id === id), startingSlots(season.league.roster_positions)),
@@ -814,5 +900,5 @@ export function buildEdition(season: EditorialSeason, week: number, players?: Pl
   ])) : standings.length && games.length ? `The standings archive closes with ${teamName(season, standings[0].team.id)} at No. 1.`
     : "The next edition picks up once Sleeper verifies the scores.";
   return { featured, recaps, previews, awards, standings, before, slots, byeSlots: byes, statuses, intro, closing,
-    byes: (upcoming?.source.data ?? []).filter(row => row.matchup_id === null).map(row => teamName(season, row.roster_id)) };
+    byes: byeNames(season, week) };
 }
