@@ -217,7 +217,7 @@ function rankingsFor(season: SeasonResults) {
 
 async function ThisWeek({ season, query }: { season: SeasonResults; query: Query }) {
   const active = season.data.state.data;
-  const currentWeek = active?.season === season.league.season && active.season_type === "regular" && season.league.status === "in_season" ? active.week : null;
+  const currentWeek = active?.season === season.league.season && active.season_type === "regular" && ["in_season","post_season"].includes(season.league.status ?? "") ? active.week : null;
   const weeks = season.weeks.filter(row => row.games.length > 0 ||
     (row.week === currentWeek && row.week >= season.league.settings.playoff_week_start && row.week < season.league.settings.playoff_week_start + Math.ceil(Math.log2(season.league.settings.playoff_teams))));
   const selected = weeks.find(week => String(week.week) === query.week)
@@ -269,7 +269,7 @@ async function ThisWeek({ season, query }: { season: SeasonResults; query: Query
       </article>;
     })}</div>}
     {selected?.completeDraw === false && <Empty>Waiting for Sleeper to confirm the remaining bracket pairings.</Empty>}
-    {!selected && <Empty>{season.league.status === "in_season" ? "No paired matchups are available for the current week. Choose another published week when available." : "The league is in the offseason or has no verified completed matchups yet."}</Empty>}
+    {!selected && <Empty>{["in_season","post_season"].includes(season.league.status ?? "") ? "No paired matchups are available for the current week. Choose another published week when available." : "The league is in the offseason or has no verified completed matchups yet."}</Empty>}
     {weeks.length > 0 && <p className="source-note">Team records and points reflect verified regular-season games before the selected week. Weekly matchup projections are unavailable from the public league feed.</p>}
   </>;
 }

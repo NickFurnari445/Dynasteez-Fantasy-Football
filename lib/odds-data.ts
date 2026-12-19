@@ -24,7 +24,7 @@ export async function captureFutures() {
   const week = state.week;
   const start = league.settings.playoff_week_start;
   const last = start + Math.ceil(Math.log2(league.settings.playoff_teams)) - 1;
-  if (league.status !== "in_season" || state.season_type !== "regular" || state.season !== league.season ||
+  if (!["in_season","post_season"].includes(league.status) || state.season_type !== "regular" || state.season !== league.season ||
     !validWeek(week) || !validWeek(start) || week > last || week !== lastScored(league) + 1 ||
     week <= (league.settings.start_week ?? 1)) return "outside capture window";
   if ((await weeklyHistory.list(league.league_id, league.season)).some(row => row.week === week)) return "already captured";
@@ -70,19 +70,20 @@ export const getFuturesView = cache(async () => {
   return { data, futures: result?.futures ?? null, playoffOdds: result?.playoffOdds ?? null, snapshots, storageAvailable };
 });
 
-export const getWeeklyView = cache(async (requested?: number, capturePlayers = false) => {
+export const getWeeklyView = cache(async (requested?: number, capturePlayers = false, display = false) => {
   const data = await getCurrentLeagueData();
   const league = data.league.data;
   const state = data.state.error ? null : data.state.data;
   const nflWeek = state?.season === league?.season && state?.season_type === "regular" && validWeek(state.week) ? state.week : null;
-  const regularEnd = validWeek(league?.settings.playoff_week_start) && league?.status === "in_season"
+  const regularEnd = validWeek(league?.settings.playoff_week_start) && ["in_season","post_season"].includes(league?.status ?? "")
     ? league.settings.playoff_week_start - 1 : 0;
   const maximum = Math.min(18, Math.max(data.week ?? 0, league ? lastScored(league) : 0, regularEnd,
-    league?.status === "in_season" ? nflWeek ?? 0 : 0));
+    ["in_season","post_season"].includes(league?.status ?? "") ? nflWeek ?? 0 : 0));
   const minimum = league && validWeek(league.settings.start_week) ? league.settings.start_week : 1;
   const weeks = Array.from({ length: Math.max(0, maximum - minimum + 1) }, (_, i) => minimum + i);
   const week = validWeek(requested) && weeks.includes(requested) ? requested : data.week;
-  const base = { data, weeks, week, record: null as number | null, result: null as ReturnType<typeof simulateWeekly> | null,
+  const issues: Record<number,string> = {};
+  const base = { issues, fallback: new Set<number>(), reason: "", data, weeks, week, record: null as number | null, result: null as ReturnType<typeof simulateWeekly> | null,
     names: {} as Record<string, string>, archived: null as Awaited<ReturnType<typeof history.getPregame>>,
     pregamePlayers: undefined as PregamePlayers | undefined };
   if (!league || week === null || !weeks.includes(week)) return { ...base, games: [] };
@@ -98,9 +99,15 @@ export const getWeeklyView = cache(async (requested?: number, capturePlayers = f
       return null;
     });
   }
-  if (week <= through || (week !== data.week && week !== nflWeek) || league.status !== "in_season"
-    || !games.length || data.league.error || source.error)
-    return { ...base, games };
+  if (display && weeklyHistory.enabled && !Object.keys(base.archived?.lines ?? {}).length) {
+    const saved = (await weeklyHistory.list(league.league_id, league.season).catch(() => []))
+      .find(row => row.week === week && row.version === oddsModelVersion);
+    if (saved?.pregame) base.archived = { ...saved, ...saved.pregame };
+  }
+  if (week <= through || (display && week !== nflWeek) || (week !== data.week && week !== nflWeek) || !["in_season","post_season"].includes(league.status)
+    || !games.length || data.league.error || source.error || data.state.error || data.rosters.error)
+    return { ...base, games, reason: week <= through ? "Final week. No matching pregame snapshot." :
+      week !== data.week && week !== nflWeek ? "Lines open during the matchup week." : "Waiting for current standings, scores and schedule." };
 
   const [nfl, historyData] = await Promise.all([getNflWeek(league.season, week, false), getLeagueResults()]);
   const season = historyData.seasons.find(item => item.league.league_id === league.league_id);
@@ -112,14 +119,18 @@ export const getWeeklyView = cache(async (requested?: number, capturePlayers = f
   const allPregame = nfl && !nfl.sources.some(item => item.error) && earliest?.length
     && earliest.every(date => Number.isFinite(date) && date > Date.now())
     && nfl.games.every(game => nflGameStatus(game.status) === "Upcoming");
-  if (!allPregame || !nfl) {
+  const partial = display && nfl && !nfl.sources.some(item => item.error) &&
+    nfl.games.some(g => nflGameStatus(g.status) === "Upcoming") &&
+    nfl.games.every(g => ["Upcoming","Live","Final"].includes(nflGameStatus(g.status) ?? ""));
+  if ((!allPregame && !partial) || !nfl || !earliest) {
     const statuses = nfl && !nfl.sources[0].error ? nfl.games.map(game => nflGameStatus(game.status)) : [];
     if (statuses.length && statuses.every(status => status === "Final")) {
       games = games.map(game => ({ ...game, status: "pending" }));
     } else if (statuses.some(status => status === "Live" || status === "Final")) {
       games = games.map(game => ({ ...game, status: "live" }));
     }
-    return { ...base, games, record };
+    return { ...base, games, record, reason: statuses.length && statuses.every(s => s === "Final")
+      ? "NFL games finished. Awaiting final fantasy scores." : "No verified schedule or current projections." };
   }
 
   const projections = new Map<string, number>();
@@ -131,9 +142,35 @@ export const getWeeklyView = cache(async (requested?: number, capturePlayers = f
     if (entry.player?.position) positions.set(entry.player_id, entry.player.position);
     names[entry.player_id] = [entry.player?.first_name, entry.player?.last_name].filter(Boolean).join(" ") || entry.player_id;
   }
+  const provider = new Set<string>();
+  const finished = new Set<string>();
+  if (display) {
+    const fixtures = new Map(nfl.games.flatMap(g => [g.home,g.away].map(team => [nflTeamCode(team),g] as const)));
+    const entries = new Map(nfl.projections.map(p => [p.player_id,p]));
+    for (const row of source.data ?? []) {
+      if (row.custom_points != null) issues[row.roster_id] = "Commissioner score override";
+      row.starters?.forEach((id,i) => {
+        const entry = entries.get(id);
+        const fixture = entry?.team && fixtures.get(nflTeamCode(entry.team));
+        const status = fixture && nflGameStatus(fixture.status);
+        const actual = row.starters_points?.[i] ?? row.players_points?.[id];
+        if (status === "Final" && typeof actual === "number" && Number.isFinite(actual)) {
+          finished.add(id);
+          projections.set(id,actual);
+        } else if (status !== "Upcoming" || actual || !fixture) {
+          projections.delete(id);
+          issues[row.roster_id] = status === "Live" ? "Starter in progress. Remaining points unavailable" : "Unverified starter game or score";
+        } else if (!projections.has(id) && entry?.player?.position === "K" && entry.stats.fgm_50p > 0 &&
+          Number.isFinite(entry.stats.pts_ppr) && Number.isFinite(entry.stats.fgm) && Number.isFinite(entry.stats.xpm)) {
+          provider.add(id);
+          projections.set(id,entry.stats.pts_ppr);
+        }
+      });
+    }
+  }
   const slots = startingSlots(league.roster_positions).length;
   let pregamePlayers: PregamePlayers | undefined;
-  if ((capturePlayers || history.enabled && !base.archived) && !data.rosters.error) {
+  if (allPregame && !display && (capturePlayers || history.enabled && !base.archived) && !data.rosters.error) {
     const directory = await getPlayers();
     if (directory.data && earliest.every(date => date > Date.now())) {
       const catalog = directory.data;
@@ -190,14 +227,34 @@ export const getWeeklyView = cache(async (requested?: number, capturePlayers = f
   const profiles: Record<number, WeeklyProfile> = {};
   const allScores = Object.values(samples).flat();
   const scheduled = new Set(games.flatMap(game => game.sides));
+  const seen = new Map<string,number>();
+  for (const row of source.data ?? []) {
+    if (!scheduled.has(row.roster_id)) continue;
+    for (const id of row.starters ?? []) {
+      const owner = seen.get(id);
+      if (owner && id !== "0") issues[owner] = issues[row.roster_id] = "Duplicate starter assignment";
+      seen.set(id,row.roster_id);
+    }
+  }
   const starters: string[] = [];
   for (const row of source.data ?? []) {
     if (!scheduled.has(row.roster_id)) continue;
     const total = lineupTotal(row.starters, slots, projections);
-    if (total !== null) {
-      profiles[row.roster_id] = { mean: total, deviation: historicalDeviation(samples[row.roster_id] ?? [], allScores) };
+    if (row.starters?.some(id => provider.has(id))) base.fallback.add(row.roster_id);
+    if (total === null) issues[row.roster_id] ??= "Incomplete starters or missing scoring projections";
+    if (total !== null && !issues[row.roster_id]) {
+      profiles[row.roster_id] = { mean: total, deviation: row.starters!.every(id=>finished.has(id)) ? 0 : historicalDeviation(samples[row.roster_id] ?? [], allScores) };
       starters.push(...row.starters!);
     }
+  }
+  if (display && !allPregame) {
+    games = games.map(g => {
+      if (g.sides.every(id => profiles[id]?.deviation === 0)) {
+        for (const id of g.sides) issues[id] = "All starters finished. Awaiting official scores";
+        return {...g,status:"pending"};
+      }
+      return g;
+    });
   }
   const allTeams = scheduled.size === data.teams.length;
   const playerProfiles: PlayerProfile[] = [];
@@ -229,11 +286,11 @@ export const getWeeklyView = cache(async (requested?: number, capturePlayers = f
     games.map(({ id, sides, status }) => [id, sides, status]), profiles, record, players, allTeams]));
   let result = weeklyCache.get(key);
   if (!result) {
-    result = simulateWeekly(games, profiles, record, players, allTeams, Number.parseInt(key.slice(0, 8), 16));
+    result = simulateWeekly(display ? games.map(g => g.status === "live" ? {...g,status:"upcoming"} : g) : games, profiles, record, players, allTeams, Number.parseInt(key.slice(0, 8), 16));
     if (weeklyCache.size >= 8) weeklyCache.clear();
     weeklyCache.set(key, result);
   }
-  if (history.enabled && !base.archived && (Object.keys(result.lines).length || pregamePlayers) && earliest.every(date => date > Date.now())) {
+  if (!display && history.enabled && !base.archived && (Object.keys(result.lines).length || pregamePlayers) && earliest.every(date => date > Date.now())) {
     await history.savePregame({ league: league.league_id, season: league.season, week, version: oddsModelVersion,
       at: new Date().toISOString(), lines: result.lines, players: pregamePlayers }).catch(error => {
       console.warn("[Odds Center] Pregame snapshot unavailable", error);

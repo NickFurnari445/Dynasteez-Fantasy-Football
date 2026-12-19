@@ -1,3 +1,4 @@
+import Weekly from "./weekly";
 import { Suspense } from "react";
 import Link from "next/link";
 import { getFuturesView } from "@/lib/odds-data";
@@ -9,7 +10,7 @@ import HistoryChart from "./history-chart";
 import "./odds.css";
 
 export const metadata = { title: "Odds Center", description: "Fair, model-generated Dynasteez fantasy football odds." };
-const tabs = [["futures", "Futures"], ["history", "Odds History"]] as const;
+const tabs = [["futures", "Futures"], ["weekly", "Weekly Lines"], ["history", "Odds History"]] as const;
 function TeamLabel({ team, fallback }: { team?: Team; fallback?: string }) {
   return <span className="odds-team">
     {team && <Avatar sources={team.avatars} size={30} fallback={<span aria-hidden="true" className="odds-avatar-fallback">{team.name.slice(0, 1)}</span>}/>}
@@ -41,7 +42,7 @@ function MarketPanel({ title, children }: { title: string; children: React.React
 }
 
 function NoMarket({ children }: { children?: React.ReactNode }) {
-  return <p className="odds-empty">{children ?? "Market unavailable with the verified data currently published by Sleeper."}</p>;
+  return <p className="odds-empty">{children ?? "Waiting for complete standings, finalized weekly scores and a consistent playoff draw."}</p>;
 }
 
 async function FuturesView({ history }: { history: boolean }) {
@@ -98,25 +99,25 @@ async function FuturesView({ history }: { history: boolean }) {
     {(["regular", "scoring"] as const).map(key => <MarketPanel key={key} title={marketLabels[key]}>{rows(key, futures) ?? <NoMarket/>}</MarketPanel>)}
     <h2 className="odds-group-title">Draft &amp; consolation</h2>
     {(["draft", "punishment"] as const).map(key => <MarketPanel key={key} title={marketLabels[key]}>{rows(key, futures) ?? <NoMarket>The custom two-week results or schedule could not be verified.</NoMarket>}</MarketPanel>)}
-    <p className="odds-note">Draft positions refer to original roster slots. The handbook specifies two-week aggregate matchups and leaves exact dates and ties unspecified. Before those weeks are verified the model uses two historical-score draws and splits exact ties by a fair draw. Movement is measured in percentage points (pp) against the previous recorded week.</p>
+    <p className="odds-note">Draft positions refer to original roster slots. The handbook specifies two-week aggregate matchups and leaves exact dates and ties unspecified. Before the first leg the model simulates two weeks and splits exact ties by a fair draw. Once scoring starts, unconfirmed dates prevent draft and punishment estimates. Movement is measured in percentage points (pp) against the previous recorded week.</p>
   </div>;
 }
 
-async function Content({ searchParams }: { searchParams: Promise<{ tab?: string }> }) {
+async function Content({ searchParams }: { searchParams: Promise<{ tab?: string; week?: string }> }) {
   const query = await searchParams;
   const tab = tabs.find(([id]) => id === query.tab)?.[0] ?? "futures";
   return <>
     <nav className="odds-tabs" aria-label="Odds Center sections">{tabs.map(([id, text]) =>
       <Link key={id} href={id === "futures" ? "/odds-center" : `/odds-center?tab=${id}`} aria-current={id === tab ? "page" : undefined}>{text}</Link>)}</nav>
     <Suspense key={tab} fallback={<div className="odds-card"><p className="odds-empty" role="status">Loading league data and model estimates…</p></div>}>
-      {<FuturesView history={tab === "history"}/>}
+      {tab === "weekly" ? <Weekly week={Number(query.week)}/> : <FuturesView history={tab === "history"}/>}
     </Suspense>
   </>;
 }
 
-export default function OddsCenter({ searchParams }: { searchParams: Promise<{ tab?: string }> }) {
+export default function OddsCenter({ searchParams }: { searchParams: Promise<{ tab?: string; week?: string }> }) {
   return <div className="odds-center">
-    <header className="odds-hero"><p>DYNASTEEZ / LEAGUE MODEL</p><h1>Odds Center</h1><span>Season futures and weekly odds history.</span></header>
+    <header className="odds-hero"><p>DYNASTEEZ / LEAGUE MODEL</p><h1>Odds Center</h1><span>Season futures, weekly lines and odds history.</span></header>
     <Suspense fallback={<p className="odds-empty" role="status">Loading Odds Center…</p>}><Content searchParams={searchParams}/></Suspense>
     <details className="odds-card odds-detail odds-method"><summary>How are these odds calculated?</summary>
       <div className="odds-method-copy"><p>Season futures use 20,000 Monte Carlo runs. We start from finalized standings and scores, then simulate the remaining schedule and postseason using each team’s historical scoring average and volatility. In-progress scores enter the season model when Sleeper finalizes the week.</p>

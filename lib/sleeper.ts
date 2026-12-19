@@ -1,3 +1,4 @@
+import { championshipSlots, consolationRules, playoffDraw } from "./postseason";
 import "server-only";
 import { cache } from "react";
 import { connection } from "next/server";
@@ -8,7 +9,7 @@ import { createSleeperClient, type ApiResult } from "./sleeper-cache";
 import { availablePicks, currentWeek, makeTeams, matchupScore, numeric, recentTransactions } from "./sleeper-model";
 import type { Draft, League, Matchup, NflState, Players, Roster, TradedPick, Transaction, User } from "./sleeper-types";
 import { weekByeTeams, type NflGame, type NflPlayerWeek } from "./nfl-week";
-import { bracketRows, bracketDecided, finalGame, lastScored, scoreCents, seasonGames, validWeek, type BracketGame } from "./league-results";
+import { bracketDecided, finalGame, lastScored, scoreCents, seasonGames, validWeek, type BracketGame } from "./league-results";
 import { confirmedPlayoffOdds, preparePlayoffModel, simulatePlayoffOdds, type PlayoffOdds } from "./playoff-odds";
 import { bracketOrder, playoffDimensions, simulateSeason, type Futures, type Postseason } from "./season-odds";
 
@@ -50,14 +51,14 @@ export const getLeagueData = cache(async (id: string = LEAGUE_ID) => {
   ]);
   const teams = makeTeams(rosters.data ?? [], users.data ?? []);
   const active = state.data;
-  const week = league.data && active?.season === league.data.season && active.season_type === "regular"
-    && league.data.status === "in_season" && active.week === lastScored(league.data) + 1 && validWeek(active.week)
+  const current = league.data && active?.season === league.data.season && active.season_type === "regular"
+    && ["in_season","post_season"].includes(league.data.status) && active.week === lastScored(league.data) + 1 && validWeek(active.week)
     ? active.week : league.data ? currentWeek(league.data, active) : null;
+  const week = league.data && lastScored(league.data) >= 17 ? 17 : current;
   const weekly = week !== null ? await client.get(`league/${id}/matchups/${week}`, list(matchupCheck)) : null;
   const start = league.data?.settings.playoff_week_start;
   const draw = week && validWeek(start) && week >= start ? await draws(id) : null;
-  const slate = draw && week && validWeek(start) ? bracketRows(week - start + 1, weekly?.data ?? [],
-    draw[0].data ?? [], draw[1].data ?? [], new Set(teams.map(team => team.id))) : null;
+  const slate = draw && week && validWeek(start) ? playoffDraw(league.data!, teams, week, weekly?.data ?? [], draw[0].data ?? []) : null;
   const matchups = weekly && slate ? { ...weekly, data: slate.rows } : weekly;
   const uncertain = new Set((await Promise.all((rosters.data ?? []).map(async roster =>
     await observedChange(id, roster) ? roster.roster_id : null))).filter(value => value !== null));
@@ -188,7 +189,7 @@ export const getCurrentSeasonOdds = cache(async () => {
   const data = await getCurrentLeagueData();
   const league = data.league.data;
   if (!league || data.league.error || data.rosters.error || data.state.error || data.state.data?.season !== league.season ||
-    !["in_season", "complete"].includes(league.status) ||
+    !["in_season", "post_season", "complete"].includes(league.status) ||
     data.teams.length !== (league.total_rosters ?? league.settings.num_teams)) return null;
 
   const { start_week: start = 1, playoff_week_start: end, playoff_teams: spots } = league.settings;
@@ -236,10 +237,15 @@ export const getCurrentSeasonOdds = cache(async () => {
     return confirmed ? { playoffOdds: confirmed, futures: null } : null;
   }
   const actual: Postseason["actual"] = {};
-  const customWeeks: number[] = [];
+  const rules = consolationRules(league);
+  if (confirmed) {
+    const slots = championshipSlots(ranked.map(entry => entry.id), official, through);
+    if (slots.some(slot => slot.conflict || (!slot.place || slot.place === 1) &&
+      (slot.round === 1 && !slot.game || through >= 14 + slot.round && (!slot.game || !bracketDecided(slot.game)))))
+      return { playoffOdds: confirmed, futures: null };
+    official = slots.flatMap(slot => slot.game ? [slot.game] : []);
+  }
   if (confirmed && validWeek(data.week) && data.week >= end) {
-    const [, consolation] = await draws(id);
-    const pairIds = new Set(ranked.map(entry => entry.id));
     const postseasonEnd = Math.min(18, Math.max(through, end + rounds - 1));
     const sources = await Promise.all(Array.from({ length: postseasonEnd - end + 1 }, (_, i) => getWeeklyMatchups(id, end + i)));
     for (const [i, source] of sources.entries()) {
@@ -252,17 +258,14 @@ export const getCurrentSeasonOdds = cache(async () => {
         const points = matchupScore(row);
         return points === null ? [] : [[row.roster_id, scoreCents(points)]];
       }));
-      const draw = bracketRows(week - end + 1, source.data, official, consolation.data ?? [], pairIds);
-      const pairs = seasonGames(league, data.state.data, week, draw.rows, pairIds);
-      if (ranked.length === 10 && [[6, 7], [8, 9]].every(([a, b]) => pairs.some(game =>
-        (week > through || finalGame(game)) && game.sides.includes(ranked[a].id) && game.sides.includes(ranked[b].id)))) customWeeks.push(week);
     }
   }
   const postseason: Postseason | null = settings.playoff_round_type === 0 && [0, 1].includes(settings.playoff_seed_type) &&
     !model.divisions && rounds > 0 && end + rounds - 1 <= 18 ? {
-      start: end, through, lengths: Array<number>(rounds).fill(1), reseed: settings.playoff_seed_type === 1,
+      start: end, through, lengths: Array<number>(rounds).fill(1), reseed: true,
       bracket: official, fixedSeeds: confirmed ? seeds : undefined, actual, custom: true,
-      customWeeks: customWeeks.length === 2 && customWeeks[1] === customWeeks[0] + 1 ? customWeeks : null,
+      customWeeks: rules.confirmed && rules.weeks.every(week => week>through ||
+        ranked.slice(6).every(entry => actual[week]?.[entry.id] !== undefined)) ? rules.weeks : null,
     } : null;
   const versioned = hash("sha256", JSON.stringify([oddsModelVersion, key, postseason]));
   const previous = oddsSnapshots.get(id);
@@ -317,10 +320,9 @@ async function loadSeasonResults(data: LeagueData, league: League) {
   const weeks = results.map((source, index) => {
     const week = weekNumbers[index];
     const start = league.settings.playoff_week_start;
-    const slate = validWeek(start) && week >= start ? bracketRows(week - start + 1, source.data ?? [],
-      bracket.data ?? [], consolation.data ?? [], rosterIds) : null;
+    const slate = validWeek(start) && week >= start ? playoffDraw(league, data.teams, week, source.data ?? [], bracket.data ?? []) : null;
     const games = seasonGames(league, data.state.data, week, slate?.rows ?? source.data ?? [], rosterIds, slate);
-    return { week, source, games, byes: slate?.byes, completeDraw: slate ? slate.complete && !bracket.error && !consolation.error : undefined };
+    return { week, source, games, byes: slate?.byes, completeDraw: slate ? slate.complete && !bracket.error : undefined };
   });
   const final = weeks.flatMap(week => week.games).filter(finalGame);
   const regular = final.filter(game => game.phase === "regular");

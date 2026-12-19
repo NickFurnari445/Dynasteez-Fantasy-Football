@@ -11,7 +11,7 @@ export async function getNewsletterEvidence(season: SeasonResults, week: number,
   const end = league.settings.playoff_week_start;
   const snapshot = (target: number) => archive.getPregame(league.league_id, league.season, oddsModelVersion, target)
     .catch(() => null);
-  const active = current && league.status === "in_season" && !season.data.league.error;
+  const active = current && ["in_season","post_season"].includes(league.status ?? "") && !season.data.league.error;
   const livePreview = active && week > through && (week === season.data.week || week === season.data.state.data?.week);
   const liveFutures = active && week === through + 1 && through > 0 && through < end;
   const finalRecap = week - 1 <= through && season.weeks.find(row => row.week === week - 1)?.games.some(finalGame);

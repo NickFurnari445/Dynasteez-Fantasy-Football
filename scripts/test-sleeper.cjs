@@ -7,7 +7,7 @@ const ts = require('typescript');
 
 // Compile the framework-independent adapter modules using the project's TypeScript.
 const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'dynasteez-sleeper-tests-'));
-for (const name of ['sleeper-types', 'sleeper-model', 'sleeper-cache', 'league-results', 'league-identity', 'weekly-editorial', 'weekly-lineup', 'newsletter-lineup', 'nfl-week', 'playoff-odds', 'odds-math', 'season-odds', 'weekly-odds', 'odds-history']) {
+for (const name of ['postseason','sleeper-types', 'sleeper-model', 'sleeper-cache', 'league-results', 'league-identity', 'weekly-editorial', 'weekly-lineup', 'newsletter-lineup', 'nfl-week', 'playoff-odds', 'odds-math', 'season-odds', 'weekly-odds', 'odds-history']) {
   const source = fs.readFileSync(path.join(__dirname, '..', 'lib', name + '.ts'), 'utf8');
   fs.writeFileSync(path.join(directory, name + '.js'), ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, esModuleInterop: true } }).outputText);
 }
@@ -18,6 +18,64 @@ const oddsMath = require(path.join(directory, 'odds-math.js'));
 const existingPlayoff = require(path.join(directory, 'playoff-odds.js'));
 const seasonOdds = require(path.join(directory, 'season-odds.js'));
 const weeklyOdds = require(path.join(directory, 'weekly-odds.js'));
+const postseason = require(path.join(directory,'postseason.js'));
+
+test('picture, official draw, completed season and linked league rollover', () => {
+  const league = {season:'2031',settings:{last_scored_leg:8}};
+  const state = {season:'2031',season_type:'regular'};
+  for(let week=1;week<=14;week++)
+    assert.equal(postseason.phase(league,{...state,week}), week<10 ? null : 'Playoff Picture');
+  for(let through=14;through<=17;through++){
+    league.settings.last_scored_leg=through;
+    assert.equal(postseason.phase(league,{...state,week:through}),'Playoffs');
+  }
+  const next = {league_id:'next',previous_league_id:'old',season:'2032',settings:{}};
+  assert.equal(postseason.phase(next,state),'previous');
+  assert.equal(postseason.phase(next,{season:'2032',season_type:'pre',week:1}),'previous');
+  assert.equal(postseason.phase(next,{season:'2032',season_type:'regular',week:1}),null);
+});
+
+test('all four reseed paths, placement, championship, incomplete decisions and conflicting draws',()=>{
+  const ids=[1,2,3,4,5,6];
+  for(const a of [3,6]) for(const b of [4,5]){
+    const low=Math.max(a,b),high=Math.min(a,b);
+    const draw=[{r:1,t1:3,t2:6,w:a,l:9-a},{r:1,t1:4,t2:5,w:b,l:9-b},
+      {r:2,t1:1,t2:low,w:1,l:low},{r:2,t1:2,t2:high,w:2,l:high},
+      {r:2,p:5,t1:9-a,t2:9-b},{r:3,p:1,t1:1,t2:2,w:2,l:1},{r:3,p:3,t1:low,t2:high}];
+    const slots=n=>postseason.championshipSlots(ids,draw,n);
+    assert.equal(slots(14)[2].b,undefined);
+    assert.deepEqual(slots(15).slice(2,4).map(s=>s.b),[low,high]);
+    assert.equal(slots(15)[5].a,undefined);
+    assert.equal(slots(16)[6].a,low);
+    assert.equal(slots(17)[5].game.w,2);
+    draw[2].t2=high;
+    assert.equal(slots(15)[2].conflict,true);
+  }
+});
+
+test('custom legs preserve original seeds, join by roster, ignore bye scores and require verified dates',()=>{
+  const teams=[8,5,7,2,6,1,3,9,4,10].map((id,i)=>({id,wins:7,losses:7,ties:0,pointsFor:2000-i,pointsAgainst:1800}));
+  const league={season:'2031',status:'post_season',settings:{last_scored_leg:14,playoff_week_start:15}};
+  const draw=[{r:1,t1:2,t2:6},{r:1,t1:1,t2:7}];
+  const rows=teams.map(t=>({roster_id:t.id,matchup_id:null,points:10}));
+  const slate=postseason.playoffDraw(league,teams,15,rows,draw);
+  assert.deepEqual(slate.byes,[8,5]);
+  const games=results.seasonGames(league,{season:'2031',week:15,season_type:'regular'},15,slate.rows,new Set(teams.map(t=>t.id)),slate);
+  assert.deepEqual(games.map(g=>g.sides),[[1,7],[2,6],[3,9],[4,10]]);
+  assert.ok(games.every(g=>g.status==='live'));
+  assert.equal(postseason.seedOrder(teams.slice(1),14).length,0);
+  const legs=[{week:15,status:'final',sides:[4,10],scores:[105,100]},{week:16,status:'final',sides:[10,4],scores:[110,100]}];
+  const rules=postseason.consolationRules(league);
+  const sum=()=>postseason.aggregate(legs,[4,10],rules);
+  assert.deepEqual(sum().totals,[205,210]);
+  assert.equal(sum().winner,null);
+  rules.confirmed=true;
+  assert.equal(sum().winner,10);
+  legs[1].scores[0]=105;
+  assert.equal(sum().winner,null);
+  legs[1].scores[0]=null;
+  assert.equal(sum().winner,null);
+});
 
 test('fair American odds round at the correct threshold and handle endpoints', () => {
   const { americanOdds, probabilityLabel, pointSpreads } = oddsMath;

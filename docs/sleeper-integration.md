@@ -11,7 +11,7 @@ npx tsc --noEmit
 npm run build
 ```
 
-The homepage prefers the same-season NFL week when it immediately follows the last scored week. Otherwise it uses the league leg or the same-season NFL state fallback. Regular-season pairings use the weekly feed. In the single-week postseason, both bracket feeds determine opponents and explicit winner/loser references. Weekly scores and starters are joined by roster ID. Unassigned slots wait for Sleeper. The two semifinal entrants absent from the opening draw have byes.
+The homepage prefers the same-season NFL week when it immediately follows the last scored week. Otherwise it uses the league leg or the same-season NFL state fallback. Regular-season pairings use the weekly feed. During the postseason, the winners bracket supplies official championship games and decisions. The site checks them against the original regular-season seeds and reseeds after both quarterfinal decisions. Weekly scores and starters are joined by roster ID. The losers bracket is fetched for reference only. See [playoff configuration](playoffs.md).
 
 See [weekly futures history](futures-history.md) for the separate persistent snapshot store and cron setup.
 
